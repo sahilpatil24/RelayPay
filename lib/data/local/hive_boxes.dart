@@ -10,6 +10,7 @@ class HiveBoxes {
   static late Box packets;
   static late Box transactions;
   static late Box serverKeyCache;
+  static late Box settings;
 
   static bool _initialized = false;
 
@@ -20,6 +21,7 @@ class HiveBoxes {
     packets = await Hive.openBox(HiveBoxNames.packets);
     transactions = await Hive.openBox(HiveBoxNames.transactions);
     serverKeyCache = await Hive.openBox(HiveBoxNames.serverKeyCache);
+    settings = await Hive.openBox(HiveBoxNames.settings);
     _initialized = true;
   }
 }

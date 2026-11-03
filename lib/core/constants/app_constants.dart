@@ -5,7 +5,7 @@ class ApiConstants {
   /// Android is 10.0.2.2; change per environment (see AppConfig below).
   static const String baseUrl = String.fromEnvironment(
     'API_BASE_URL',
-    defaultValue: 'http://10.0.2.2:8080',
+    defaultValue: 'http://10.0.2.2:8081',
   );
 
   static const String register = '/api/auth/register';
@@ -28,6 +28,7 @@ class HiveBoxNames {
   static const String packets = 'packets_box'; // stores serialized MeshPacket + status
   static const String transactions = 'transactions_box';
   static const String serverKeyCache = 'server_key_box';
+  static const String settings = 'settings_box';
 }
 
 class BleProtocolConstants {

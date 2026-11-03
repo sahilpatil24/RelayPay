@@ -102,6 +102,33 @@ class DashboardScreen extends ConsumerWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
+                    Text('Send a payment', style: Theme.of(context).textTheme.titleMedium),
+                    const SizedBox(height: 6),
+                    Text(
+                      'Pick who to pay from the Users tab — the payment amount and '
+                      'remarks are entered on the next screen.',
+                      style: Theme.of(context).textTheme.bodyMedium,
+                    ),
+                    const SizedBox(height: 16),
+                    SizedBox(
+                      width: double.infinity,
+                      child: ElevatedButton.icon(
+                        icon: const Icon(Icons.send_rounded),
+                        label: const Text('Choose a recipient'),
+                        onPressed: () => ref.read(selectedTabIndexProvider.notifier).state = 1,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(20),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
                     Text('Ready to receive a payment?', style: Theme.of(context).textTheme.titleMedium),
                     const SizedBox(height: 6),
                     Text(

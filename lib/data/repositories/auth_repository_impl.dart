@@ -4,6 +4,7 @@ import '../../domain/entities/app_user.dart';
 import '../../domain/repositories/auth_repository.dart';
 import '../datasources/local/auth_local_datasource.dart';
 import '../datasources/remote/auth_remote_datasource.dart';
+import '../local/dummy_users.dart';
 
 class AuthRepositoryImpl implements AuthRepository {
   final AuthRemoteDataSource _remote;
@@ -30,12 +31,24 @@ class AuthRepositoryImpl implements AuthRepository {
       );
       return Result.success(AppUser.fromJson(json));
     } catch (e) {
-      return Result.failure(_dioClient.mapError(e));
+      return Result.failure(await _dioClient.mapError(e));
     }
   }
 
   @override
   Future<Result<Session>> login({required String upiId, required String password}) async {
+    // Demo accounts — see DummyUsers doc comment. No network call for these,
+    // so login works even with no backend running at all.
+    if (DummyUsers.matches(upiId: upiId, password: password)) {
+      final session = Session(
+        user: DummyUsers.findByUpiId(upiId)!,
+        token: 'dummy-token-$upiId',
+      );
+      await _local.saveSession(session);
+      _dioClient.setAuthToken(session.token);
+      return Result.success(session);
+    }
+
     try {
       final json = await _remote.login(upiId: upiId, password: password);
       final session = Session(
@@ -51,7 +64,7 @@ class AuthRepositoryImpl implements AuthRepository {
       _dioClient.setAuthToken(session.token);
       return Result.success(session);
     } catch (e) {
-      return Result.failure(_dioClient.mapError(e));
+      return Result.failure(await _dioClient.mapError(e));
     }
   }
 

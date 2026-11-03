@@ -25,3 +25,8 @@ final pendingPacketsCountProvider = Provider<int>((ref) {
 /// Currently-connected BLE peer's device id, if any (surfaced on the
 /// dashboard). Set by the payment/transfer flow when a connection succeeds.
 final connectedDeviceIdProvider = StateProvider<String?>((ref) => null);
+
+/// Which bottom-nav tab is active. Lets the Dashboard's "Send a payment"
+/// button jump straight to the Users tab instead of leaving Payment
+/// undiscoverable.
+final selectedTabIndexProvider = StateProvider<int>((ref) => 0);

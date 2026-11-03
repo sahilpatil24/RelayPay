@@ -136,7 +136,7 @@ class PacketRepositoryImpl implements PacketRepository {
 
       return Result.success(result);
     } catch (e) {
-      final failure = _dioClient.mapError(e);
+      final failure = await _dioClient.mapError(e);
       final exhausted = attempting.uploadAttempts >= BleProtocolConstants.maxRetries;
       // Revert to a retryable state unless retries are exhausted, so the next
       // connectivity-restored event or manual retry picks it back up.

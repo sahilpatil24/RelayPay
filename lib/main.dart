@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:upi_mesh_app/presentation/screens/payment/payment_screen.dart';
 import 'core/theme/app_theme.dart';
 import 'data/local/hive_boxes.dart';
 import 'presentation/providers/auth_provider.dart';
@@ -28,6 +27,14 @@ class _UpiMeshAppState extends ConsumerState<UpiMeshApp> {
   @override
   void initState() {
     super.initState();
+
+    // Apply any previously-saved server address (see the login screen's
+    // Settings icon) before anything else fires a network call.
+    final savedBaseUrl = HiveBoxes.settings.get('server_base_url') as String?;
+    if (savedBaseUrl != null && savedBaseUrl.isNotEmpty) {
+      ref.read(dioClientProvider).setBaseUrl(savedBaseUrl);
+    }
+
     // Auto-upload pending packets the moment connectivity comes back —
     // set up once, independent of which screen is visible.
     _reconnectSub = ref.read(connectivityServiceProvider).onConnectivityRestored.listen((_) {
@@ -62,9 +69,8 @@ class _RootRouter extends ConsumerWidget {
     if (auth.restoring) {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
-    if (auth.isLoggedIn) {
+    if (!auth.isLoggedIn) {
       return const LoginScreen();
-      // return const PaymentScreen();
     }
     return const HomeShell();
   }
