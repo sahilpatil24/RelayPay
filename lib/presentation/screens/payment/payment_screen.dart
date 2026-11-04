@@ -44,11 +44,20 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
       body: SafeArea(
         child: switch (state.step) {
           PaymentStep.idle || PaymentStep.error => _buildForm(sender),
+          // PaymentStep.checkingPermissions || PaymentStep.creatingPacket => _buildLoading('Preparing encrypted packet…'),
+          // PaymentStep.scanning => _buildPeerList(state),
+          // PaymentStep.connecting => _buildLoading('Connecting to device…'),
+          // PaymentStep.sending => _buildLoading('Sending encrypted packet…'),
+          // PaymentStep.success => _buildSuccess(),
+          // // TODO: Handle this case.
+          // PaymentStep.uploadingDirectly => throw UnimplementedError(),
           PaymentStep.checkingPermissions || PaymentStep.creatingPacket => _buildLoading('Preparing encrypted packet…'),
+          PaymentStep.uploadingDirectly => _buildLoading('You\'re online — sending straight to the bank…'),
           PaymentStep.scanning => _buildPeerList(state),
           PaymentStep.connecting => _buildLoading('Connecting to device…'),
           PaymentStep.sending => _buildLoading('Sending encrypted packet…'),
           PaymentStep.success => _buildSuccess(),
+
         },
       ),
     );
