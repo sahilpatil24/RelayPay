@@ -1,5 +1,6 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/constants/app_constants.dart';
+import '../../core/network/dio_client.dart';
 import '../../domain/entities/mesh_packet.dart';
 import '../../domain/repositories/ble_transport.dart';
 import 'core_providers.dart';
@@ -30,3 +31,23 @@ final connectedDeviceIdProvider = StateProvider<String?>((ref) => null);
 /// button jump straight to the Users tab instead of leaving Payment
 /// undiscoverable.
 final selectedTabIndexProvider = StateProvider<int>((ref) => 0);
+
+/// Result of the last manual "Check backend" tap on the Dashboard. Null
+/// means "not checked yet this session" — distinct from a failed check.
+final backendTestResultProvider = StateProvider<ConnectionTestResult?>((ref) => null);
+
+final backendTestingProvider = StateProvider<bool>((ref) => false);
+
+class BackendTestController {
+  final Ref _ref;
+  BackendTestController(this._ref);
+
+  Future<void> check() async {
+    _ref.read(backendTestingProvider.notifier).state = true;
+    final result = await _ref.read(dioClientProvider).testConnection();
+    _ref.read(backendTestResultProvider.notifier).state = result;
+    _ref.read(backendTestingProvider.notifier).state = false;
+  }
+}
+
+final backendTestControllerProvider = Provider((ref) => BackendTestController(ref));

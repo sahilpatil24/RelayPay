@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../../core/network/dio_client.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../domain/repositories/ble_transport.dart';
 import '../../providers/auth_provider.dart';
@@ -95,6 +96,8 @@ class DashboardScreen extends ConsumerWidget {
                 ),
               ],
             ),
+            const SizedBox(height: 12),
+            _buildBackendCard(context, ref),
             const SizedBox(height: 24),
             Card(
               child: Padding(
@@ -106,7 +109,7 @@ class DashboardScreen extends ConsumerWidget {
                     const SizedBox(height: 6),
                     Text(
                       'Pick who to pay from the Users tab — the payment amount and '
-                      'remarks are entered on the next screen.',
+                          'remarks are entered on the next screen.',
                       style: Theme.of(context).textTheme.bodyMedium,
                     ),
                     const SizedBox(height: 16),
@@ -190,6 +193,60 @@ class DashboardScreen extends ConsumerWidget {
       default:
         return 'Unknown';
     }
+  }
+
+  Widget _buildBackendCard(BuildContext context, WidgetRef ref) {
+    final result = ref.watch(backendTestResultProvider);
+    final testing = ref.watch(backendTestingProvider);
+    final baseUrl = ref.watch(dioClientProvider).baseUrl;
+
+    Color statusColor;
+    IconData statusIcon;
+    String statusText;
+    if (result == null) {
+      statusColor = AppColors.textSecondary;
+      statusIcon = Icons.help_outline_rounded;
+      statusText = 'Not checked yet';
+    } else if (result.reachable) {
+      statusColor = AppColors.success;
+      statusIcon = Icons.check_circle_rounded;
+      statusText = result.message;
+    } else {
+      statusColor = AppColors.danger;
+      statusIcon = Icons.error_rounded;
+      statusText = result.message;
+    }
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(statusIcon, color: statusColor, size: 22),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('Backend', style: Theme.of(context).textTheme.titleMedium),
+                  const SizedBox(height: 2),
+                  Text(baseUrl, style: const TextStyle(fontSize: 11, color: AppColors.textSecondary)),
+                  const SizedBox(height: 4),
+                  Text(statusText, style: TextStyle(fontSize: 12.5, color: statusColor)),
+                ],
+              ),
+            ),
+            TextButton(
+              onPressed: testing ? null : () => ref.read(backendTestControllerProvider).check(),
+              child: testing
+                  ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                  : const Text('Check'),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }
 

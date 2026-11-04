@@ -21,6 +21,16 @@ class ConnectivityService {
     }).where((restored) => restored);
   }
 
-  Stream<bool> get onStatusChanged =>
-      _connectivity.onConnectivityChanged.map((results) => !results.contains(ConnectivityResult.none));
+  /// Emits the CURRENT status immediately, then every subsequent change.
+  /// Without the initial emit, a UI subscribing to this (e.g. the Dashboard's
+  /// "Internet" card) stays stuck on a loading state forever if connectivity
+  /// simply never changes after app start — connectivity_plus's own
+  /// onConnectivityChanged only fires on transitions, not the current state.
+  Stream<bool> get onStatusChanged async* {
+    final current = await _connectivity.checkConnectivity();
+    yield !current.contains(ConnectivityResult.none);
+    yield* _connectivity.onConnectivityChanged.map(
+          (results) => !results.contains(ConnectivityResult.none),
+    );
+  }
 }

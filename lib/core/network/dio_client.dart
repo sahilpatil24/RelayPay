@@ -3,19 +3,25 @@ import 'package:dio/dio.dart';
 import '../constants/app_constants.dart';
 import '../utils/result.dart';
 
+class ConnectionTestResult {
+  final bool reachable;
+  final String message;
+  const ConnectionTestResult({required this.reachable, required this.message});
+}
+
 class DioClient {
   final Dio dio;
   String? _authToken;
 
   DioClient()
       : dio = Dio(
-          BaseOptions(
-            baseUrl: ApiConstants.baseUrl,
-            connectTimeout: ApiConstants.connectTimeout,
-            receiveTimeout: ApiConstants.receiveTimeout,
-            headers: {'Content-Type': 'application/json'},
-          ),
-        ) {
+    BaseOptions(
+      baseUrl: ApiConstants.baseUrl,
+      connectTimeout: ApiConstants.connectTimeout,
+      receiveTimeout: ApiConstants.receiveTimeout,
+      headers: {'Content-Type': 'application/json'},
+    ),
+  ) {
     dio.interceptors.add(
       InterceptorsWrapper(
         onRequest: (options, handler) {
@@ -38,6 +44,34 @@ class DioClient {
   /// never reachable.
   void setBaseUrl(String url) => dio.options.baseUrl = url;
 
+  /// Explicit "is my backend actually reachable" check, since the only
+  /// existing signals (login working, users loading) are indirect and easy
+  /// to misread. Hits GET /api/accounts (always present per the backend
+  /// README) — even a non-2xx response still proves the server itself was
+  /// reached, which is what this question is really asking.
+  Future<ConnectionTestResult> testConnection() async {
+    try {
+      final response = await dio.get(ApiConstants.accounts);
+      return ConnectionTestResult(
+        reachable: true,
+        message: 'Server responded (HTTP ${response.statusCode}) at $baseUrl.',
+      );
+    } on DioException catch (e) {
+      if (e.type == DioExceptionType.badResponse) {
+        // Got an HTTP response at all — the server IS reachable, even
+        // though this particular endpoint returned an error.
+        return ConnectionTestResult(
+          reachable: true,
+          message: 'Server is reachable at $baseUrl (HTTP ${e.response?.statusCode} from /api/accounts).',
+        );
+      }
+      final failure = await mapError(e);
+      return ConnectionTestResult(reachable: false, message: failure.message);
+    } catch (e) {
+      return ConnectionTestResult(reachable: false, message: e.toString());
+    }
+  }
+
   /// Maps Dio exceptions to the app's [AppFailure] taxonomy. Async because a
   /// connection error is ambiguous — it can mean "this device has no
   /// internet" OR "this device is online but can't reach the configured
@@ -52,7 +86,7 @@ class DioClient {
           return AppFailure(
             FailureType.connectionTimeout,
             'The server at "$baseUrl" didn\'t respond in time. Check that the backend is running and reachable, '
-            'and that the server address is correct (Settings on the login screen).',
+                'and that the server address is correct (Settings on the login screen).',
             cause: error,
           );
         case DioExceptionType.connectionError:
@@ -64,7 +98,7 @@ class DioClient {
           return AppFailure(
             FailureType.noInternet,
             'Can\'t reach the server at "$baseUrl". Make sure your phone and the backend are on the same '
-            'network, the backend is running, and the address is correct (Settings on the login screen).',
+                'network, the backend is running, and the address is correct (Settings on the login screen).',
             cause: error,
           );
         case DioExceptionType.badResponse:
