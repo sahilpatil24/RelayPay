@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'package:flutter_reactive_ble/flutter_reactive_ble.dart' hide Result;
+import 'package:universal_ble/universal_ble.dart' as uble;
 import '../../core/constants/app_constants.dart';
 import '../../core/permissions/permission_service.dart';
 import '../../core/utils/result.dart';
@@ -7,47 +7,51 @@ import '../../domain/entities/mesh_packet.dart';
 import '../../domain/repositories/ble_transport.dart';
 import 'ble_protocol.dart';
 
-
-/// NOTE ON PACKAGE VERSIONS: flutter_reactive_ble and flutter_ble_peripheral
-/// both change their public API between versions faster than most plugins.
-/// The Central-role code below (scanning/connecting/writing via
-/// FlutterReactiveBle) is the part I'm most confident matches the pubspec
-/// version pinned (5.3.1). The Peripheral-role section (GATT server /
-/// advertising) is the highest-risk part of this whole app to get exactly
-/// right against your installed plugin version — check
-/// `flutter_ble_peripheral`'s current README for the exact
-/// BleService/BleCharacteristic/onWriteRequest API before relying on it, and
-/// treat that section as a first draft to verify against the real package,
-/// not a guarantee.
+/// Built against universal_ble ^2.1.1's documented API (pub.dev, verified
+/// publisher navideck.com) as of this writing — a single package covering
+/// both the Central/sender role (scan, connect, write) AND the
+/// Peripheral/receiver role (advertise, GATT server), which is why this
+/// replaces the earlier two-plugin approach (flutter_reactive_ble +
+/// flutter_ble_peripheral — the latter is now deprecated/merged into this
+/// package upstream). Imported with an `uble` prefix throughout specifically
+/// to avoid a repeat of the earlier `Result` name-collision bug.
 class BleTransportImpl implements BleTransport {
-  final FlutterReactiveBle _ble = FlutterReactiveBle();
   final PermissionService _permissionService;
 
-  final _uuidService = Uuid.parse(BleProtocolConstants.serviceUuid);
-  final _uuidTransferChar = Uuid.parse(BleProtocolConstants.transferCharacteristicUuid);
-  final _uuidAckChar = Uuid.parse(BleProtocolConstants.ackCharacteristicUuid);
+  final String _serviceUuid = BleProtocolConstants.serviceUuid;
+  final String _transferCharUuid = BleProtocolConstants.transferCharacteristicUuid;
+  final String _ackCharUuid = BleProtocolConstants.ackCharacteristicUuid;
 
-  StreamSubscription<ConnectionStateUpdate>? _connectionSub;
+  /// Scanning only hands us BleDevice objects transiently through a stream,
+  /// but sendPacket() is called later by deviceId string — so discovered
+  /// devices are cached here to call instance methods (connect,
+  /// discoverServices, getCharacteristic) on them when needed.
+  final Map<String, uble.BleDevice> _discoveredDevices = {};
+
   final _reassembler = BleFrameReassembler();
   final _receivedController = StreamController<MeshPacket>.broadcast();
+  bool _isAdvertising = false;
 
   BleTransportImpl(this._permissionService);
 
   @override
-  Stream<BleAdapterState> get adapterState => _ble.statusStream.map(_mapStatus);
+  Stream<BleAdapterState> get adapterState {
+    final controller = StreamController<BleAdapterState>.broadcast();
+    uble.UniversalBle.getBluetoothAvailabilityState().then((s) => controller.add(_mapAvailability(s)));
+    uble.UniversalBle.onAvailabilityChange = (state) => controller.add(_mapAvailability(state));
+    return controller.stream;
+  }
 
-  BleAdapterState _mapStatus(BleStatus status) {
-    switch (status) {
-      case BleStatus.ready:
+  BleAdapterState _mapAvailability(uble.AvailabilityState state) {
+    switch (state) {
+      case uble.AvailabilityState.poweredOn:
         return BleAdapterState.on;
-      case BleStatus.poweredOff:
+      case uble.AvailabilityState.poweredOff:
         return BleAdapterState.off;
-      case BleStatus.unauthorized:
+      case uble.AvailabilityState.unauthorized:
         return BleAdapterState.unauthorized;
-      case BleStatus.unsupported:
+      case uble.AvailabilityState.unsupported:
         return BleAdapterState.unsupported;
-      case BleStatus.locationServicesDisabled:
-        return BleAdapterState.off; // treated as "can't scan" from the app's POV
       default:
         return BleAdapterState.unknown;
     }
@@ -63,80 +67,72 @@ class BleTransportImpl implements BleTransport {
 
   @override
   Stream<DiscoveredPeer> scanForPeers() {
-    return _ble.scanForDevices(withServices: [_uuidService], scanMode: ScanMode.lowLatency).map(
-          (device) => DiscoveredPeer(deviceId: device.id, name: device.name, rssi: device.rssi),
-        );
+    final controller = StreamController<DiscoveredPeer>.broadcast();
+    final sub = uble.UniversalBle.scanStream.listen((device) {
+      _discoveredDevices[device.deviceId] = device;
+      controller.add(DiscoveredPeer(deviceId: device.deviceId, name: device.name, rssi: device.rssi ?? 0));
+    });
+    uble.UniversalBle.startScan(
+      scanFilter: uble.ScanFilter(withServices: [_serviceUuid]),
+    );
+    controller.onCancel = () {
+      sub.cancel();
+      uble.UniversalBle.stopScan();
+    };
+    return controller.stream;
   }
 
   @override
   Future<void> stopScan() async {
-    // flutter_reactive_ble stops scanning automatically when the
-    // scanForDevices() stream subscription is cancelled by the caller.
+    await uble.UniversalBle.stopScan();
   }
 
   @override
   Stream<BlePeerConnectionState> connectionStateFor(String deviceId) {
     final controller = StreamController<BlePeerConnectionState>.broadcast();
+    final device = _discoveredDevices[deviceId];
+    if (device == null) {
+      controller.add(BlePeerConnectionState.failed);
+      controller.close();
+      return controller.stream;
+    }
+
     controller.add(BlePeerConnectionState.connecting);
-
-    _connectionSub = _ble
-        .connectToDevice(id: deviceId, connectionTimeout: BleProtocolConstants.connectionTimeout)
-        .listen(
-      (update) {
-        switch (update.connectionState) {
-          case DeviceConnectionState.connecting:
-            controller.add(BlePeerConnectionState.connecting);
-            break;
-          case DeviceConnectionState.connected:
-            controller.add(BlePeerConnectionState.connected);
-            break;
-          case DeviceConnectionState.disconnecting:
-          case DeviceConnectionState.disconnected:
-            controller.add(BlePeerConnectionState.disconnected);
-            break;
-        }
-      },
-      onError: (Object e) {
-        controller.add(BlePeerConnectionState.failed);
-      },
+    final sub = device.connectionStream.listen(
+          (isConnected) => controller.add(isConnected ? BlePeerConnectionState.connected : BlePeerConnectionState.disconnected),
+      onError: (_) => controller.add(BlePeerConnectionState.failed),
     );
-
+    device.connect().catchError((_) => controller.add(BlePeerConnectionState.failed));
+    controller.onCancel = () => sub.cancel();
     return controller.stream;
   }
 
   @override
   Future<Result<void>> sendPacket({required String deviceId, required MeshPacket packet}) async {
-    final transferChar = QualifiedCharacteristic(
-      serviceId: _uuidService,
-      characteristicId: _uuidTransferChar,
-      deviceId: deviceId,
-    );
-    final ackChar = QualifiedCharacteristic(
-      serviceId: _uuidService,
-      characteristicId: _uuidAckChar,
-      deviceId: deviceId,
-    );
+    final device = _discoveredDevices[deviceId];
+    if (device == null) {
+      return Result.failure(const AppFailure(FailureType.deviceDisconnected, 'Device is no longer available.'));
+    }
 
     try {
-      final frames = BleFrame.framesFor(packet);
+      await device.discoverServices();
+      final transferChar = await device.getCharacteristic(_transferCharUuid, service: _serviceUuid);
+      final ackChar = await device.getCharacteristic(_ackCharUuid, service: _serviceUuid);
 
-      // Listen for the peer's ACK/NACK before we start writing, so we don't
-      // miss a fast reply.
       final ackCompleter = Completer<bool>();
-      final ackSub = _ble.subscribeToCharacteristic(ackChar).listen((data) {
+      await ackChar.notifications.subscribe();
+      final ackSub = ackChar.onValueReceived.listen((data) {
         if (data.isEmpty || ackCompleter.isCompleted) return;
-        final type = data[0];
-        if (type == BleFrame.typeAck) {
+        if (data[0] == BleFrame.typeAck) {
           ackCompleter.complete(true);
-        } else if (type == BleFrame.typeNack) {
+        } else if (data[0] == BleFrame.typeNack) {
           ackCompleter.complete(false);
         }
       });
 
+      final frames = BleFrame.framesFor(packet);
       for (final frame in frames) {
-        await _ble
-            .writeCharacteristicWithResponse(transferChar, value: frame)
-            .timeout(BleProtocolConstants.transferTimeout);
+        await transferChar.write(frame, withResponse: true).timeout(BleProtocolConstants.transferTimeout);
       }
 
       final delivered = await ackCompleter.future.timeout(
@@ -159,53 +155,94 @@ class BleTransportImpl implements BleTransport {
   }
 
   // --- Peripheral / Receiver role ---
-  //
-  // flutter_reactive_ble cannot advertise a GATT server, so the receiver side
-  // needs a peripheral-capable plugin. The shape below (advertise + register
-  // a writable characteristic + a write-request callback + a notifiable ack
-  // characteristic) is what flutter_ble_peripheral exposes at a conceptual
-  // level; verify the exact method/class names against the version you add
-  // to pubspec.yaml — this is the one part of the app I could not
-  // cross-check against a live SDK.
 
   @override
   Stream<MeshPacket> startReceiving() {
-    // Real implementation sketch (pseudocode-accurate, verify exact API):
-    //
-    //   final peripheral = FlutterBlePeripheral();
-    //   await peripheral.start(AdvertiseData(
-    //     serviceUuid: BleProtocolConstants.serviceUuid,
-    //     localName: 'UPI-Mesh-${deviceShortId}',
-    //   ));
-    //   peripheral.onWriteRequest.listen((request) {
-    //     if (request.characteristicUuid == transferCharacteristicUuid) {
-    //       final packet = _reassembler.handleFrame(Uint8List.fromList(request.value));
-    //       if (packet != null) {
-    //         peripheral.notify(ackCharacteristicUuid, BleFrame.buildAck(packet.packetId));
-    //         _receivedController.add(packet);
-    //       }
-    //     }
-    //   }, onError: (_) {
-    //     // FormatException from the reassembler = corrupted transfer.
-    //     peripheral.notify(ackCharacteristicUuid, BleFrame.buildNack(currentPacketId));
-    //     _reassembler.reset();
-    //   });
-    //
-    // Left as a documented gap rather than shipped-but-wrong code — see class doc.
-    throw UnimplementedError(
-      'Peripheral GATT server wiring needs to be finalized against your installed '
-      'flutter_ble_peripheral version. See the inline sketch in this method and '
-      'the class-level doc comment for what to wire up.',
+    _startAdvertisingAndListening();
+    return _receivedController.stream;
+  }
+
+  Future<void> _startAdvertisingAndListening() async {
+    final caps = await uble.UniversalBlePeripheral.getCapabilities();
+    if (!caps.supportsPeripheralMode) {
+      _receivedController.addError(
+        StateError('This device/platform does not support acting as a BLE peripheral.'),
+      );
+      return;
+    }
+
+    final readiness = await uble.UniversalBlePeripheral.getAvailabilityState();
+    if (readiness != uble.PeripheralReadinessState.ready) {
+      _receivedController.addError(
+        StateError('Bluetooth peripheral mode is not ready ($readiness). Check Bluetooth is on and permissions are granted.'),
+      );
+      return;
+    }
+
+    await uble.UniversalBlePeripheral.addService(
+      uble.BlePeripheralService(
+        uuid: _serviceUuid,
+        primary: true,
+        characteristics: [
+          uble.BlePeripheralCharacteristic(
+            uuid: _transferCharUuid,
+            properties: [uble.CharacteristicProperty.write],
+            permissions: [uble.PeripheralAttributePermission.writeable],
+          ),
+          uble.BlePeripheralCharacteristic(
+            uuid: _ackCharUuid,
+            properties: [uble.CharacteristicProperty.notify, uble.CharacteristicProperty.read],
+            permissions: [uble.PeripheralAttributePermission.readable],
+          ),
+        ],
+      ),
     );
+
+    uble.UniversalBlePeripheral.setWriteRequestHandlers((deviceId, characteristicId, offset, value) {
+      if (characteristicId.toLowerCase() != _transferCharUuid.toLowerCase() || value == null) {
+        return uble.PeripheralWriteRequestResult();
+      }
+      try {
+        final packet = _reassembler.handleFrame(value);
+        if (packet != null) {
+          uble.UniversalBlePeripheral.updateCharacteristicValue(
+            characteristicId: _ackCharUuid,
+            value: BleFrame.buildAck(packet.packetId),
+            deviceId: deviceId,
+          );
+          _receivedController.add(packet);
+        }
+      } on FormatException {
+        // Corrupted transfer — NACK the sender and drop it silently rather
+        // than crashing or accepting a bad packet.
+        final failedId = _reassembler.packetId ?? '';
+        uble.UniversalBlePeripheral.updateCharacteristicValue(
+          characteristicId: _ackCharUuid,
+          value: BleFrame.buildNack(failedId),
+          deviceId: deviceId,
+        );
+        _reassembler.reset();
+      }
+      return uble.PeripheralWriteRequestResult();
+    });
+
+    await uble.UniversalBlePeripheral.startAdvertising(
+      services: [_serviceUuid],
+      localName: 'UPI-Mesh-Receiver',
+    );
+    _isAdvertising = true;
   }
 
   @override
   Future<void> stopReceiving() async {
+    if (_isAdvertising) {
+      await uble.UniversalBlePeripheral.stopAdvertising();
+      _isAdvertising = false;
+    }
     _reassembler.reset();
   }
 
   Future<void> dispose() async {
-    await _connectionSub?.cancel();
     await _receivedController.close();
   }
 }
