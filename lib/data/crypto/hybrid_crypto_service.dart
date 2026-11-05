@@ -39,8 +39,14 @@ class HybridCryptoService {
 
   /// Parses the base64 DER (X.509 SubjectPublicKeyInfo) returned by
   /// GET /api/server-key and caches it in memory for subsequent encrypts.
+  // void loadPublicKeyFromBase64(String base64Der) {
+  //   _cachedPublicKey = _parseRsaPublicKeyFromX509(base64Der);
+  // }
   void loadPublicKeyFromBase64(String base64Der) {
     _cachedPublicKey = _parseRsaPublicKeyFromX509(base64Der);
+    // TEMP DEBUG — remove after diagnosing
+    // ignore: avoid_print
+    print('DEBUG RSA key: bitLength=${_cachedPublicKey!.modulus!.bitLength}, exponent=${_cachedPublicKey!.exponent}');
   }
 
   bool get hasPublicKey => _cachedPublicKey != null;
@@ -58,7 +64,7 @@ class HybridCryptoService {
     final modulus = (pkSeq.elements[0] as ASN1Integer).valueAsBigInteger;
     final exponent = (pkSeq.elements[1] as ASN1Integer).valueAsBigInteger;
 
-    return pc_api.RSAPublicKey(modulus, exponent);
+    return pc_api.RSAPublicKey(modul us, exponent);
   }
 
   /// Encrypts [plaintextJson] and returns the base64 string ready to place
@@ -96,13 +102,38 @@ class HybridCryptoService {
     final combined = Uint8List.fromList([...wrappedKey, ...iv, ...aesCiphertextAndTag]);
     return base64Encode(combined);
   }
+  //
+  // Uint8List _rsaOaepEncrypt(Uint8List data, pc_api.RSAPublicKey publicKey) {
+  //   final digest = pc.SHA256Digest(); // see class doc — swap to SHA1Digest() if backend uses JDK default OAEP
+  //   final oaepEncoding = pc.OAEPEncoding.withCustomDigest(() => pc.SHA256Digest(), pc.RSAEngine());
+  //   oaepEncoding.init(true, pc.PublicKeyParameter<pc_api.RSAPublicKey>(publicKey));
+  //   // ignore: unused_local_variable
+  //   final _ = digest;
+  //   return oaepEncoding.process(data);
+  // }
 
-  Uint8List _rsaOaepEncrypt(Uint8List data, pc_api.RSAPublicKey publicKey) {
-    final digest = pc.SHA256Digest(); // see class doc — swap to SHA1Digest() if backend uses JDK default OAEP
-    final oaepEncoding = pc.OAEPEncoding.withCustomDigest(() => pc.SHA256Digest(), pc.RSAEngine());
-    oaepEncoding.init(true, pc.PublicKeyParameter<pc_api.RSAPublicKey>(publicKey));
-    // ignore: unused_local_variable
-    final _ = digest;
+  //claude try 1
+  // Uint8List _rsaOaepEncrypt(Uint8List data, pc_api.RSAPublicKey publicKey) {
+  //   final oaepEncoding = pc.OAEPEncoding(pc.RSAEngine());
+  //   oaepEncoding.init(true, pc.PublicKeyParameter<pc_api.RSAPublicKey>(publicKey));
+  //   return oaepEncoding.process(data);
+  // }
+
+  //gpt try 1
+  Uint8List _rsaOaepEncrypt(
+      Uint8List data,
+      pc_api.RSAPublicKey publicKey,
+      ) {
+    final oaepEncoding = pc.OAEPEncoding.withCustomDigest(
+          () => pc.SHA256Digest(),
+      pc.RSAEngine(),
+    );
+
+    oaepEncoding.init(
+      true,
+      pc.PublicKeyParameter<pc_api.RSAPublicKey>(publicKey),
+    );
+
     return oaepEncoding.process(data);
   }
 
