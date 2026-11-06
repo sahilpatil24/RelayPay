@@ -64,7 +64,7 @@ class HybridCryptoService {
     final modulus = (pkSeq.elements[0] as ASN1Integer).valueAsBigInteger;
     final exponent = (pkSeq.elements[1] as ASN1Integer).valueAsBigInteger;
 
-    return pc_api.RSAPublicKey(modul us, exponent);
+    return pc_api.RSAPublicKey(modulus, exponent);
   }
 
   /// Encrypts [plaintextJson] and returns the base64 string ready to place
