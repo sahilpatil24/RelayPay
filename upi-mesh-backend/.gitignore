@@ -1,0 +1,7 @@
+target/
+.idea/
+*.iml
+.mvn/
+.vscode/
+server-keypair.dat
+*.log
