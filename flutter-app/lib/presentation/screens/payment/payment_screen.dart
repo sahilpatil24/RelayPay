@@ -203,8 +203,10 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
             Text('Packet sent', style: Theme.of(context).textTheme.headlineMedium),
             const SizedBox(height: 8),
             Text(
-              'Your encrypted payment packet was delivered over Bluetooth. '
-              'It will reach the bank once any device holding it gets internet access.',
+              // 'Your encrypted payment packet was delivered over Bluetooth. '
+              // 'It will reach the bank once any device holding it gets internet access.',
+              'Your encrypted payment packet was delivered to the bank.. '
+              'The payment will be/is processed.',
               textAlign: TextAlign.center,
               style: Theme.of(context).textTheme.bodyMedium,
             ),
