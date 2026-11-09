@@ -16,7 +16,7 @@ class PacketRepositoryImpl implements PacketRepository {
   final HybridCryptoService _crypto;
   final DioClient _dioClient;
 
-  static const int _defaultTtl = 5; // matches the backend simulator's default TTL
+  static const int _defaultTtl = 5;
   static const _uuid = Uuid();
 
   PacketRepositoryImpl(this._local, this._remote, this._crypto, this._dioClient);
@@ -64,7 +64,6 @@ class PacketRepositoryImpl implements PacketRepository {
       await _local.save(packet);
       return Result.success(packet);
     } on StateError catch (e) {
-      // No cached public key and we're offline — cannot encrypt without it.
       return Result.failure(AppFailure(FailureType.noInternet,
           'Payment can\'t be prepared: no cached bank key yet and no internet to fetch one. $e'));
     } catch (e) {
@@ -83,14 +82,10 @@ class PacketRepositoryImpl implements PacketRepository {
     _crypto.loadPublicKeyFromBase64(fetched);
   }
 
-  /// Called once at app start / login while online, so packets can later be
-  /// composed offline. Safe to call repeatedly — no-op if already cached.
   Future<void> primePublicKeyCache() async {
     try {
       await _ensurePublicKeyCached();
-    } catch (_) {
-      // Best-effort — if it fails, createEncryptedPacket will retry when needed.
-    }
+    } catch (_) {}
   }
 
   @override
@@ -132,14 +127,20 @@ class PacketRepositoryImpl implements PacketRepository {
       final result = await _remote.ingestPacket(packet, bridgeNodeId: _thisDeviceId);
 
       final finalStatus = result.isInvalid ? PacketStatus.failed : PacketStatus.completed;
-      await _local.save(attempting.copyWith(status: finalStatus, lastError: result.isInvalid ? result.reason : null));
+      // clearLastError:!result.isInvalid is the fix — on a successful
+      // outcome (including DUPLICATE_DROPPED, which counts as "already
+      // handled elsewhere"), any stale error from a previous failed
+      // attempt now actually gets wiped instead of sticking forever.
+      await _local.save(attempting.copyWith(
+        status: finalStatus,
+        lastError: result.isInvalid ? result.reason : null,
+        clearLastError: !result.isInvalid,
+      ));
 
       return Result.success(result);
     } catch (e) {
       final failure = await _dioClient.mapError(e);
       final exhausted = attempting.uploadAttempts >= BleProtocolConstants.maxRetries;
-      // Revert to a retryable state unless retries are exhausted, so the next
-      // connectivity-restored event or manual retry picks it back up.
       await _local.save(
         attempting.copyWith(
           status: exhausted ? PacketStatus.failed : packet.status,
@@ -154,7 +155,7 @@ class PacketRepositoryImpl implements PacketRepository {
   Future<void> uploadAllPending() async {
     final pending = await getPendingUploadPackets();
     for (final packet in pending) {
-      await uploadPacket(packet); // sequential — keeps ordering and avoids hammering the backend
+      await uploadPacket(packet);
     }
   }
 

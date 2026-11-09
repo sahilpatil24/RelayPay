@@ -1,19 +1,12 @@
 import 'package:equatable/equatable.dart';
 import '../../core/constants/app_constants.dart';
 
-/// Wire format matching the backend's `MeshPacket.java` exactly:
-/// { packetId, ttl, createdAt, ciphertext }.
-///
-/// `status`, `localCreatedAt`, `sourceUpiId` (who composed it locally) and
-/// `uploadAttempts` are LOCAL-ONLY bookkeeping fields, never sent to the
-/// backend — they're stripped by [toWireJson].
 class MeshPacket extends Equatable {
   final String packetId;
   final int ttl;
   final int createdAt;
-  final String ciphertext; // base64: [256B RSA-wrapped AES key][12B IV][AES-GCM ciphertext+tag]
+  final String ciphertext;
 
-  // Local-only bookkeeping — not part of the backend wire format.
   final PacketStatus status;
   final int localCreatedAt;
   final int uploadAttempts;
@@ -30,8 +23,6 @@ class MeshPacket extends Equatable {
     this.lastError,
   });
 
-  /// Exactly the shape the backend expects on the wire (BLE transfer AND
-  /// /api/bridge/ingest use this same JSON — no extra fields).
   Map<String, dynamic> toWireJson() => {
         'packetId': packetId,
         'ttl': ttl,
@@ -49,7 +40,6 @@ class MeshPacket extends Equatable {
         localCreatedAt: DateTime.now().millisecondsSinceEpoch,
       );
 
-  /// Full local persistence shape (includes bookkeeping fields), used for Hive storage.
   Map<String, dynamic> toStorageJson() => {
         ...toWireJson(),
         'status': status.name,
@@ -69,10 +59,14 @@ class MeshPacket extends Equatable {
         lastError: json['lastError'] as String?,
       );
 
+  // clearLastError is the fix: passing lastError:null alone can't actually
+  // clear the field (Dart's `??` treats null as "not provided" and falls
+  // back to the old value) — this flag makes clearing explicit.
   MeshPacket copyWith({
     PacketStatus? status,
     int? uploadAttempts,
     String? lastError,
+    bool clearLastError = false,
   }) =>
       MeshPacket(
         packetId: packetId,
@@ -82,16 +76,15 @@ class MeshPacket extends Equatable {
         status: status ?? this.status,
         localCreatedAt: localCreatedAt,
         uploadAttempts: uploadAttempts ?? this.uploadAttempts,
-        lastError: lastError ?? this.lastError,
+        lastError: clearLastError ? null : (lastError ?? this.lastError),
       );
 
   @override
   List<Object?> get props => [packetId, ttl, createdAt, ciphertext, status, uploadAttempts];
 }
 
-/// Outcome shape returned by POST /api/bridge/ingest.
 class BridgeIngestResult extends Equatable {
-  final String outcome; // SETTLED | DUPLICATE_DROPPED | INVALID
+  final String outcome;
   final String packetHash;
   final String? reason;
   final int? transactionId;
