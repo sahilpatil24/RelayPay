@@ -99,7 +99,7 @@ class BleTransportImpl implements BleTransport {
 
     controller.add(BlePeerConnectionState.connecting);
     final sub = device.connectionStream.listen(
-          (isConnected) => controller.add(isConnected ? BlePeerConnectionState.connected : BlePeerConnectionState.disconnected),
+      (isConnected) => controller.add(isConnected ? BlePeerConnectionState.connected : BlePeerConnectionState.disconnected),
       onError: (_) => controller.add(BlePeerConnectionState.failed),
     );
     device.connect().catchError((_) => controller.add(BlePeerConnectionState.failed));
@@ -226,9 +226,15 @@ class BleTransportImpl implements BleTransport {
       return uble.PeripheralWriteRequestResult();
     });
 
+    // No localName here deliberately — flags (3B) + our 128-bit service UUID
+    // (18B) + a name would blow past the 31-byte legacy BLE advertising
+    // packet limit, which can silently drop the service UUID itself from
+    // the broadcast. Since scanForPeers() filters by service UUID, that
+    // would mean the sender never finds this device at all, at any range —
+    // that's the bug this fixes. The name isn't needed: DiscoveredPeer
+    // already falls back to showing the raw device ID when name is null.
     await uble.UniversalBlePeripheral.startAdvertising(
       services: [_serviceUuid],
-      localName: 'UPI-Mesh-Receiver',
     );
     _isAdvertising = true;
   }
