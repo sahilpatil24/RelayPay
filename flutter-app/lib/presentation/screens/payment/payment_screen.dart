@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/theme/app_theme.dart';
+import '../../widgets/pulsing_icon.dart';
 import '../../../domain/entities/app_user.dart';
 import '../../../domain/repositories/ble_transport.dart';
 import '../../providers/auth_provider.dart';
@@ -44,20 +45,12 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
       body: SafeArea(
         child: switch (state.step) {
           PaymentStep.idle || PaymentStep.error => _buildForm(sender),
-          // PaymentStep.checkingPermissions || PaymentStep.creatingPacket => _buildLoading('Preparing encrypted packet…'),
-          // PaymentStep.scanning => _buildPeerList(state),
-          // PaymentStep.connecting => _buildLoading('Connecting to device…'),
-          // PaymentStep.sending => _buildLoading('Sending encrypted packet…'),
-          // PaymentStep.success => _buildSuccess(),
-          // // TODO: Handle this case.
-          // PaymentStep.uploadingDirectly => throw UnimplementedError(),
           PaymentStep.checkingPermissions || PaymentStep.creatingPacket => _buildLoading('Preparing encrypted packet…'),
           PaymentStep.uploadingDirectly => _buildLoading('You\'re online — sending straight to the bank…'),
           PaymentStep.scanning => _buildPeerList(state),
           PaymentStep.connecting => _buildLoading('Connecting to device…'),
           PaymentStep.sending => _buildLoading('Sending encrypted packet…'),
           PaymentStep.success => _buildSuccess(),
-
         },
       ),
     );
@@ -155,7 +148,7 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
     return Column(
       children: [
         const SizedBox(height: 12),
-        const Icon(Icons.bluetooth_searching_rounded, size: 40, color: AppColors.primary),
+        const PulsingIcon(icon: Icons.bluetooth_searching_rounded, color: AppColors.primary, size: 40),
         const SizedBox(height: 8),
         Text('Searching for ${widget.receiver.name}\'s device…', style: Theme.of(context).textTheme.bodyMedium),
         const SizedBox(height: 16),
@@ -203,10 +196,8 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
             Text('Packet sent', style: Theme.of(context).textTheme.headlineMedium),
             const SizedBox(height: 8),
             Text(
-              // 'Your encrypted payment packet was delivered over Bluetooth. '
-              // 'It will reach the bank once any device holding it gets internet access.',
               'Your encrypted payment packet was delivered to the bank.. '
-              'The payment will be/is processed.',
+                             'The payment will be/is processed.',
               textAlign: TextAlign.center,
               style: Theme.of(context).textTheme.bodyMedium,
             ),
