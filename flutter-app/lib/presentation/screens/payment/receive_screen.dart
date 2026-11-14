@@ -5,6 +5,7 @@ import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/result.dart';
 import '../../../domain/entities/mesh_packet.dart';
 import '../../providers/core_providers.dart';
+import '../../widgets/pulsing_icon.dart';
 
 enum _ReceiveState { starting, listening, unavailable, error }
 
@@ -42,9 +43,6 @@ class _ReceiveScreenState extends ConsumerState<ReceiveScreen> {
     }
 
     try {
-      // Peripheral/GATT-server wiring — see BleTransportImpl doc comment.
-      // This currently throws UnimplementedError until the peripheral side
-      // is finalized against your installed flutter_ble_peripheral version.
       final stream = transport.startReceiving();
       setState(() => _state = _ReceiveState.listening);
       _sub = stream.listen(
@@ -60,7 +58,6 @@ class _ReceiveScreenState extends ConsumerState<ReceiveScreen> {
               }
             },
             failure: (f) {
-              // e.g. FailureType.duplicatePacket — already have this one, safely ignored.
               if (mounted && f.type != FailureType.duplicatePacket) {
                 ScaffoldMessenger.of(context).showSnackBar(
                   SnackBar(content: Text(f.message), backgroundColor: AppColors.danger),
@@ -70,18 +67,22 @@ class _ReceiveScreenState extends ConsumerState<ReceiveScreen> {
           );
         },
         onError: (Object e) {
+          // Now surfaces as a persistent error screen instead of only a
+          // transient snackbar — previously, if advertising failed
+          // asynchronously (unsupported hardware, Bluetooth off), the UI
+          // would keep showing "Waiting for nearby senders…" as if it
+          // were working, with only a snackbar flashing by.
           if (!mounted) return;
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Receive error: $e'), backgroundColor: AppColors.danger),
-          );
+          setState(() {
+            _state = _ReceiveState.error;
+            _errorMessage = 'Receive error: $e';
+          });
         },
       );
     } catch (e) {
       setState(() {
         _state = _ReceiveState.unavailable;
-        _errorMessage = 'Receiving isn\'t wired up yet on this build — the peripheral '
-            '(GATT-server) side needs to be finalized against your Bluetooth plugin. '
-            'See BleTransportImpl for the implementation sketch.';
+        _errorMessage = 'Could not start receiving: $e';
       });
     }
   }
@@ -130,14 +131,9 @@ class _ReceiveScreenState extends ConsumerState<ReceiveScreen> {
   Widget _buildListening() {
     return Column(
       children: [
-        const SizedBox(height: 20),
-        Container(
-          width: 64,
-          height: 64,
-          decoration: BoxDecoration(color: AppColors.success.withOpacity(0.12), shape: BoxShape.circle),
-          child: const Icon(Icons.bluetooth_audio_rounded, color: AppColors.success, size: 32),
-        ),
-        const SizedBox(height: 12),
+        const SizedBox(height: 24),
+        const PulsingIcon(icon: Icons.bluetooth_audio_rounded, color: AppColors.success, size: 32),
+        const SizedBox(height: 4),
         Text('Waiting for nearby senders…', style: Theme.of(context).textTheme.titleMedium),
         const SizedBox(height: 4),
         Text('Keep this screen open.', style: Theme.of(context).textTheme.bodyMedium),
