@@ -163,80 +163,90 @@ class BleTransportImpl implements BleTransport {
   }
 
   Future<void> _startAdvertisingAndListening() async {
-    final caps = await uble.UniversalBlePeripheral.getCapabilities();
-    if (!caps.supportsPeripheralMode) {
-      _receivedController.addError(
-        StateError('This device/platform does not support acting as a BLE peripheral.'),
-      );
-      return;
-    }
+    try {
+      // Deliberately NOT gating on caps.supportsPeripheralMode here. Some
+      // capability checks on Android internally use
+      // BluetoothAdapter.isMultipleAdvertisementSupported(), which checks
+      // something stricter than plain single-advertisement support and is
+      // documented to return false on real hardware that can advertise fine
+      // (see AltBeacon/android-beacon-library#266). Rather than trust a
+      // pre-check that can false-negative, let the actual startAdvertising()
+      // call below be the real test — if the hardware genuinely can't
+      // advertise, that call fails with a specific error instead of a
+      // generic "not supported" guess before we've even tried.
 
-    final readiness = await uble.UniversalBlePeripheral.getAvailabilityState();
-    if (readiness != uble.PeripheralReadinessState.ready) {
-      _receivedController.addError(
-        StateError('Bluetooth peripheral mode is not ready ($readiness). Check Bluetooth is on and permissions are granted.'),
-      );
-      return;
-    }
-
-    await uble.UniversalBlePeripheral.addService(
-      uble.BlePeripheralService(
-        uuid: _serviceUuid,
-        primary: true,
-        characteristics: [
-          uble.BlePeripheralCharacteristic(
-            uuid: _transferCharUuid,
-            properties: [uble.CharacteristicProperty.write],
-            permissions: [uble.PeripheralAttributePermission.writeable],
-          ),
-          uble.BlePeripheralCharacteristic(
-            uuid: _ackCharUuid,
-            properties: [uble.CharacteristicProperty.notify, uble.CharacteristicProperty.read],
-            permissions: [uble.PeripheralAttributePermission.readable],
-          ),
-        ],
-      ),
-    );
-
-    uble.UniversalBlePeripheral.setWriteRequestHandlers((deviceId, characteristicId, offset, value) {
-      if (characteristicId.toLowerCase() != _transferCharUuid.toLowerCase() || value == null) {
-        return uble.PeripheralWriteRequestResult();
+      final readiness = await uble.UniversalBlePeripheral.getAvailabilityState();
+      if (readiness != uble.PeripheralReadinessState.ready) {
+        _receivedController.addError(
+          StateError('Bluetooth peripheral mode is not ready ($readiness). Check Bluetooth is on and permissions are granted.'),
+        );
+        return;
       }
-      try {
-        final packet = _reassembler.handleFrame(value);
-        if (packet != null) {
+
+      await uble.UniversalBlePeripheral.addService(
+        uble.BlePeripheralService(
+          uuid: _serviceUuid,
+          primary: true,
+          characteristics: [
+            uble.BlePeripheralCharacteristic(
+              uuid: _transferCharUuid,
+              properties: [uble.CharacteristicProperty.write],
+              permissions: [uble.PeripheralAttributePermission.writeable],
+            ),
+            uble.BlePeripheralCharacteristic(
+              uuid: _ackCharUuid,
+              properties: [uble.CharacteristicProperty.notify, uble.CharacteristicProperty.read],
+              permissions: [uble.PeripheralAttributePermission.readable],
+            ),
+          ],
+        ),
+      );
+
+      uble.UniversalBlePeripheral.setWriteRequestHandlers((deviceId, characteristicId, offset, value) {
+        if (characteristicId.toLowerCase() != _transferCharUuid.toLowerCase() || value == null) {
+          return uble.PeripheralWriteRequestResult();
+        }
+        try {
+          final packet = _reassembler.handleFrame(value);
+          if (packet != null) {
+            uble.UniversalBlePeripheral.updateCharacteristicValue(
+              characteristicId: _ackCharUuid,
+              value: BleFrame.buildAck(packet.packetId),
+              deviceId: deviceId,
+            );
+            _receivedController.add(packet);
+          }
+        } on FormatException {
+          // Corrupted transfer — NACK the sender and drop it silently rather
+          // than crashing or accepting a bad packet.
+          final failedId = _reassembler.packetId ?? '';
           uble.UniversalBlePeripheral.updateCharacteristicValue(
             characteristicId: _ackCharUuid,
-            value: BleFrame.buildAck(packet.packetId),
+            value: BleFrame.buildNack(failedId),
             deviceId: deviceId,
           );
-          _receivedController.add(packet);
+          _reassembler.reset();
         }
-      } on FormatException {
-        // Corrupted transfer — NACK the sender and drop it silently rather
-        // than crashing or accepting a bad packet.
-        final failedId = _reassembler.packetId ?? '';
-        uble.UniversalBlePeripheral.updateCharacteristicValue(
-          characteristicId: _ackCharUuid,
-          value: BleFrame.buildNack(failedId),
-          deviceId: deviceId,
-        );
-        _reassembler.reset();
-      }
-      return uble.PeripheralWriteRequestResult();
-    });
+        return uble.PeripheralWriteRequestResult();
+      });
 
-    // No localName here deliberately — flags (3B) + our 128-bit service UUID
-    // (18B) + a name would blow past the 31-byte legacy BLE advertising
-    // packet limit, which can silently drop the service UUID itself from
-    // the broadcast. Since scanForPeers() filters by service UUID, that
-    // would mean the sender never finds this device at all, at any range —
-    // that's the bug this fixes. The name isn't needed: DiscoveredPeer
-    // already falls back to showing the raw device ID when name is null.
-    await uble.UniversalBlePeripheral.startAdvertising(
-      services: [_serviceUuid],
-    );
-    _isAdvertising = true;
+      // No localName here deliberately — flags (3B) + our 128-bit service UUID
+      // (18B) + a name would blow past the 31-byte legacy BLE advertising
+      // packet limit, which can silently drop the service UUID itself from
+      // the broadcast. Since scanForPeers() filters by service UUID, that
+      // would mean the sender never finds this device at all, at any range —
+      // that's the bug this fixes. The name isn't needed: DiscoveredPeer
+      // already falls back to showing the raw device ID when name is null.
+      await uble.UniversalBlePeripheral.startAdvertising(
+        services: [_serviceUuid],
+      );
+      _isAdvertising = true;
+    } catch (e) {
+      // Any real failure — including startAdvertising() itself throwing —
+      // now surfaces as a proper stream error instead of becoming an
+      // unhandled async exception that's easy to miss in logs.
+      _receivedController.addError(StateError('Could not start receiving: $e'));
+    }
   }
 
   @override
