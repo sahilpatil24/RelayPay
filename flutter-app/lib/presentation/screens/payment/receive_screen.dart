@@ -4,6 +4,8 @@ import 'dart:async';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/result.dart';
 import '../../../domain/entities/mesh_packet.dart';
+import '../../../domain/repositories/ble_transport.dart';
+import '../../../domain/repositories/packet_repository.dart';
 import '../../providers/core_providers.dart';
 import '../../widgets/pulsing_icon.dart';
 
@@ -22,18 +24,28 @@ class _ReceiveScreenState extends ConsumerState<ReceiveScreen> {
   StreamSubscription<MeshPacket>? _sub;
   final List<MeshPacket> _received = [];
 
+  // Captured once, up front, instead of calling ref.read(...) again in
+  // dispose() or inside async callbacks that might fire after the widget
+  // is gone. This is what fixes the "Cannot use ref after the widget was
+  // disposed" crash — ref itself is only guaranteed usable while the
+  // widget is alive, but these captured references stay valid for as long
+  // as we need them (cancelling a subscription, stopping the transport).
+  late final BleTransport _transport;
+  late final PacketRepository _packetRepository;
+
   @override
   void initState() {
     super.initState();
+    _transport = ref.read(bleTransportProvider);
+    _packetRepository = ref.read(packetRepositoryProvider);
     _start();
   }
 
   Future<void> _start() async {
-    final transport = ref.read(bleTransportProvider);
-
-    if (!await transport.hasRequiredPermissions()) {
-      final granted = await transport.requestRequiredPermissions();
+    if (!await _transport.hasRequiredPermissions()) {
+      final granted = await _transport.requestRequiredPermissions();
       if (!granted) {
+        if (!mounted) return;
         setState(() {
           _state = _ReceiveState.error;
           _errorMessage = 'Bluetooth permissions were denied. Enable them in Settings to receive a payment.';
@@ -43,22 +55,22 @@ class _ReceiveScreenState extends ConsumerState<ReceiveScreen> {
     }
 
     try {
-      final stream = transport.startReceiving();
+      final stream = _transport.startReceiving();
+      if (!mounted) return;
       setState(() => _state = _ReceiveState.listening);
       _sub = stream.listen(
         (packet) async {
-          final result = await ref.read(packetRepositoryProvider).storeReceivedPacket(packet);
+          final result = await _packetRepository.storeReceivedPacket(packet);
+          if (!mounted) return;
           result.when(
             success: (stored) {
               setState(() => _received.insert(0, stored));
-              if (mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Packet received and stored.'), backgroundColor: AppColors.success),
-                );
-              }
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('Packet received and stored.'), backgroundColor: AppColors.success),
+              );
             },
             failure: (f) {
-              if (mounted && f.type != FailureType.duplicatePacket) {
+              if (f.type != FailureType.duplicatePacket) {
                 ScaffoldMessenger.of(context).showSnackBar(
                   SnackBar(content: Text(f.message), backgroundColor: AppColors.danger),
                 );
@@ -67,11 +79,6 @@ class _ReceiveScreenState extends ConsumerState<ReceiveScreen> {
           );
         },
         onError: (Object e) {
-          // Now surfaces as a persistent error screen instead of only a
-          // transient snackbar — previously, if advertising failed
-          // asynchronously (unsupported hardware, Bluetooth off), the UI
-          // would keep showing "Waiting for nearby senders…" as if it
-          // were working, with only a snackbar flashing by.
           if (!mounted) return;
           setState(() {
             _state = _ReceiveState.error;
@@ -80,6 +87,7 @@ class _ReceiveScreenState extends ConsumerState<ReceiveScreen> {
         },
       );
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _state = _ReceiveState.unavailable;
         _errorMessage = 'Could not start receiving: $e';
@@ -90,7 +98,7 @@ class _ReceiveScreenState extends ConsumerState<ReceiveScreen> {
   @override
   void dispose() {
     _sub?.cancel();
-    ref.read(bleTransportProvider).stopReceiving();
+    _transport.stopReceiving();
     super.dispose();
   }
 

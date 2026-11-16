@@ -21,6 +21,12 @@ class PacketRepositoryImpl implements PacketRepository {
 
   PacketRepositoryImpl(this._local, this._remote, this._crypto, this._dioClient);
 
+
+  /// Whether this device is currently ready to create payments offline —
+  /// i.e. the bank's public key is already cached locally. Doesn't trigger
+  /// a fetch; just reports current status.
+  bool get isReadyForOfflinePayments => _crypto.hasPublicKey;
+
   String get _thisDeviceId {
     const key = 'device_id';
     final existing = HiveBoxes.session.get(key) as String?;
@@ -82,10 +88,26 @@ class PacketRepositoryImpl implements PacketRepository {
     _crypto.loadPublicKeyFromBase64(fetched);
   }
 
-  Future<void> primePublicKeyCache() async {
+//   Future<void> primePublicKeyCache() async {
+//     try {
+//       await _ensurePublicKeyCached();
+//     } catch (_) {}
+//   }
+
+  /// Returns true if the server's public key is cached and ready for
+  /// offline packet creation — whether it was already cached or was just
+  /// fetched successfully. Returns false (instead of silently swallowing
+  /// the error, as this used to) if fetching failed, so callers — like the
+  /// Dashboard's "Prepare for offline use" card — can actually show the
+  /// user whether this device is ready to create payments offline.
+  Future<bool> primePublicKeyCache() async {
+    if (_crypto.hasPublicKey) return true;
     try {
       await _ensurePublicKeyCached();
-    } catch (_) {}
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   @override
