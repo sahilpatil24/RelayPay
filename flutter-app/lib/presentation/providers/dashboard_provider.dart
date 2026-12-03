@@ -51,3 +51,31 @@ class BackendTestController {
 }
 
 final backendTestControllerProvider = Provider((ref) => BackendTestController(ref));
+
+enum OfflineReadiness { unknown, checking, ready, notReady }
+
+final offlineReadinessProvider = StateProvider<OfflineReadiness>((ref) => OfflineReadiness.unknown);
+
+class OfflineReadinessController {
+  final Ref _ref;
+  OfflineReadinessController(this._ref);
+
+  /// Checks current status without attempting a fetch — call this on
+  /// Dashboard open so the card reflects reality immediately.
+  void refreshStatus() {
+    final ready = _ref.read(packetRepositoryImplProvider).isReadyForOfflinePayments;
+    _ref.read(offlineReadinessProvider.notifier).state = ready ? OfflineReadiness.ready : OfflineReadiness.notReady;
+  }
+
+  /// Explicitly fetches and caches the bank's public key — call this while
+  /// online, e.g. after switching to a new device or a fresh install, so
+  /// offline packet creation works later without any surprise failures.
+  Future<void> prepareNow() async {
+    _ref.read(offlineReadinessProvider.notifier).state = OfflineReadiness.checking;
+    final success = await _ref.read(packetRepositoryImplProvider).primePublicKeyCache();
+    _ref.read(offlineReadinessProvider.notifier).state =
+        success ? OfflineReadiness.ready : OfflineReadiness.notReady;
+  }
+}
+
+final offlineReadinessControllerProvider = Provider((ref) => OfflineReadinessController(ref));
