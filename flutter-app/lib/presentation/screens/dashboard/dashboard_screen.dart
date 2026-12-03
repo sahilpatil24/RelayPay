@@ -8,11 +8,26 @@ import '../../providers/core_providers.dart';
 import '../../providers/dashboard_provider.dart';
 import '../payment/receive_screen.dart';
 
-class DashboardScreen extends ConsumerWidget {
+class DashboardScreen extends ConsumerStatefulWidget {
   const DashboardScreen({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<DashboardScreen> createState() => _DashboardScreenState();
+}
+
+class _DashboardScreenState extends ConsumerState<DashboardScreen> {
+  @override
+  void initState() {
+    super.initState();
+    // Reflect actual offline-readiness status immediately on open, rather
+    // than leaving the card showing "unknown" until the user taps something.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      ref.read(offlineReadinessControllerProvider).refreshStatus();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final bleState = ref.watch(bleAdapterStateProvider);
     final isOnline = ref.watch(isOnlineProvider);
     final connectedDeviceId = ref.watch(connectedDeviceIdProvider);
@@ -30,7 +45,10 @@ class DashboardScreen extends ConsumerWidget {
         ],
       ),
       body: RefreshIndicator(
-        onRefresh: () async => ref.invalidate(packetsStreamProvider),
+        onRefresh: () async {
+          ref.invalidate(packetsStreamProvider);
+          ref.read(offlineReadinessControllerProvider).refreshStatus();
+        },
         child: ListView(
           padding: const EdgeInsets.all(16),
           children: [
@@ -98,6 +116,8 @@ class DashboardScreen extends ConsumerWidget {
             ),
             const SizedBox(height: 12),
             _buildBackendCard(context, ref),
+            const SizedBox(height: 12),
+            _buildOfflineReadinessCard(context, ref),
             const SizedBox(height: 24),
             Card(
               child: Padding(
@@ -109,7 +129,7 @@ class DashboardScreen extends ConsumerWidget {
                     const SizedBox(height: 6),
                     Text(
                       'Pick who to pay from the Users tab — the payment amount and '
-                          'remarks are entered on the next screen.',
+                      'remarks are entered on the next screen.',
                       style: Theme.of(context).textTheme.bodyMedium,
                     ),
                     const SizedBox(height: 16),
@@ -242,6 +262,73 @@ class DashboardScreen extends ConsumerWidget {
               child: testing
                   ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
                   : const Text('Check'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Whether this device has the bank's public key cached, i.e. can create
+  /// encrypted payment packets even with zero internet. Added after a real
+  /// bug: this used to fail silently on a fresh device that had never
+  /// successfully reached the backend while online — offline packet
+  /// creation would just fail with no clear way to know why, or to fix it
+  /// ahead of time.
+  Widget _buildOfflineReadinessCard(BuildContext context, WidgetRef ref) {
+    final readiness = ref.watch(offlineReadinessProvider);
+
+    Color statusColor;
+    IconData statusIcon;
+    String statusText;
+    switch (readiness) {
+      case OfflineReadiness.ready:
+        statusColor = AppColors.success;
+        statusIcon = Icons.check_circle_rounded;
+        statusText = 'Ready — this device can create payments with zero internet.';
+        break;
+      case OfflineReadiness.notReady:
+        statusColor = AppColors.warning;
+        statusIcon = Icons.warning_amber_rounded;
+        statusText = 'Not ready yet — connect to the internet once and tap Prepare.';
+        break;
+      case OfflineReadiness.checking:
+        statusColor = AppColors.textSecondary;
+        statusIcon = Icons.hourglass_empty_rounded;
+        statusText = 'Checking…';
+        break;
+      case OfflineReadiness.unknown:
+        statusColor = AppColors.textSecondary;
+        statusIcon = Icons.help_outline_rounded;
+        statusText = 'Not checked yet';
+        break;
+    }
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(statusIcon, color: statusColor, size: 22),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('Offline payments', style: Theme.of(context).textTheme.titleMedium),
+                  const SizedBox(height: 4),
+                  Text(statusText, style: TextStyle(fontSize: 12.5, color: statusColor)),
+                ],
+              ),
+            ),
+            TextButton(
+              onPressed: readiness == OfflineReadiness.checking
+                  ? null
+                  : () => ref.read(offlineReadinessControllerProvider).prepareNow(),
+              child: readiness == OfflineReadiness.checking
+                  ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                  : const Text('Prepare'),
             ),
           ],
         ),
