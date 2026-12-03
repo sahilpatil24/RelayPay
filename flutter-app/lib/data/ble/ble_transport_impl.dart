@@ -107,6 +107,28 @@ class BleTransportImpl implements BleTransport {
     return controller.stream;
   }
 
+  /// Android's BLE stack allows only ONE GATT operation in flight per
+  /// connection at a time — issuing a second one before the first has
+  /// fully settled at the hardware level (even if awaited correctly in
+  /// Dart) gets rejected with WRITE_REQUEST_BUSY. This wraps any single
+  /// GATT operation (a characteristic write, a notification subscribe)
+  /// with a short retry-with-backoff specifically for that error, rather
+  /// than failing the whole transfer on the first busy signal.
+  Future<T> _withBusyRetry<T>(Future<T> Function() operation, {int maxAttempts = 4}) async {
+    for (var attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        return await operation();
+      } catch (e) {
+        final isBusy = e.toString().contains('writeRequestBusy') ||
+            e.toString().contains('WRITE_REQUEST_BUSY') ||
+            e.toString().toLowerCase().contains('busy');
+        if (!isBusy || attempt == maxAttempts - 1) rethrow;
+        await Future.delayed(Duration(milliseconds: 200 * (attempt + 1)));
+      }
+    }
+    throw StateError('unreachable');
+  }
+
   @override
   Future<Result<void>> sendPacket({required String deviceId, required MeshPacket packet}) async {
     final device = _discoveredDevices[deviceId];
@@ -116,11 +138,17 @@ class BleTransportImpl implements BleTransport {
 
     try {
       await device.discoverServices();
+      // Give Android's BLE stack a moment to fully settle after service
+      // discovery before the first GATT operation — issuing one
+      // immediately is a common trigger for WRITE_REQUEST_BUSY even when
+      // everything is correctly awaited in Dart.
+      await Future.delayed(const Duration(milliseconds: 300));
+
       final transferChar = await device.getCharacteristic(_transferCharUuid, service: _serviceUuid);
       final ackChar = await device.getCharacteristic(_ackCharUuid, service: _serviceUuid);
 
       final ackCompleter = Completer<bool>();
-      await ackChar.notifications.subscribe();
+      await _withBusyRetry(() => ackChar.notifications.subscribe());
       final ackSub = ackChar.onValueReceived.listen((data) {
         if (data.isEmpty || ackCompleter.isCompleted) return;
         if (data[0] == BleFrame.typeAck) {
@@ -132,7 +160,22 @@ class BleTransportImpl implements BleTransport {
 
       final frames = BleFrame.framesFor(packet);
       for (final frame in frames) {
-        await transferChar.write(frame, withResponse: true).timeout(BleProtocolConstants.transferTimeout);
+        // withResponse:false deliberately — "with response" depends on the
+        // peripheral sending a GATT-level ack for every single chunk, which
+        // depends on universal_ble's Android peripheral implementation
+        // handling it correctly and promptly. That's the least mature part
+        // of this whole plugin ecosystem, and a stalled/dropped GATT ack
+        // was hanging every transfer until the 30s timeout fired with no
+        // useful error. We don't need it anyway — BleFrame's own ACK/NACK
+        // (over the separate ack characteristic) is our real delivery
+        // confirmation. The small delay below keeps chunk writes from
+        // outrunning the peripheral's buffer, since "without response"
+        // writes get no automatic flow control; if a chunk is still lost,
+        // the receiver's checksum catches it safely (NACK, not corruption).
+        await _withBusyRetry(
+          () => transferChar.write(frame, withResponse: false).timeout(BleProtocolConstants.transferTimeout),
+        );
+        await Future.delayed(const Duration(milliseconds: 30));
       }
 
       final delivered = await ackCompleter.future.timeout(
@@ -162,6 +205,25 @@ class BleTransportImpl implements BleTransport {
     return _receivedController.stream;
   }
 
+  /// "service-add-failed / Service add timed out" is a documented,
+  /// intermittently-flaky Android GATT-server registration failure —
+  /// commonly triggered by leftover native state from a previous
+  /// advertise/service session that wasn't fully torn down (e.g. rapidly
+  /// reopening the Receiving screen during testing). It's transient, not
+  /// permanent, so retry with backoff instead of surfacing it as a hard
+  /// failure on the first attempt.
+  Future<void> _withServiceAddRetry(Future<void> Function() operation, {int maxAttempts = 3}) async {
+    for (var attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        await operation();
+        return;
+      } catch (e) {
+        if (attempt == maxAttempts - 1) rethrow;
+        await Future.delayed(Duration(milliseconds: 500 * (attempt + 1)));
+      }
+    }
+  }
+
   Future<void> _startAdvertisingAndListening() async {
     try {
       // Deliberately NOT gating on caps.supportsPeripheralMode here. Some
@@ -183,14 +245,14 @@ class BleTransportImpl implements BleTransport {
         return;
       }
 
-      await uble.UniversalBlePeripheral.addService(
+      await _withServiceAddRetry(() => uble.UniversalBlePeripheral.addService(
         uble.BlePeripheralService(
           uuid: _serviceUuid,
           primary: true,
           characteristics: [
             uble.BlePeripheralCharacteristic(
               uuid: _transferCharUuid,
-              properties: [uble.CharacteristicProperty.write],
+              properties: [uble.CharacteristicProperty.write, uble.CharacteristicProperty.writeWithoutResponse],
               permissions: [uble.PeripheralAttributePermission.writeable],
             ),
             uble.BlePeripheralCharacteristic(
@@ -200,7 +262,7 @@ class BleTransportImpl implements BleTransport {
             ),
           ],
         ),
-      );
+      ));
 
       uble.UniversalBlePeripheral.setWriteRequestHandlers((deviceId, characteristicId, offset, value) {
         if (characteristicId.toLowerCase() != _transferCharUuid.toLowerCase() || value == null) {
