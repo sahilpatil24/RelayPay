@@ -1,0 +1,478 @@
+================================================================================
+PROJECT CONTEXT & DEEP CODE INSPECTION — OFFLINE UPI MESH NETWORK
+================================================================================
+Generated: 2026-11-10
+Purpose: Standalone, comprehensive reference for any LLM / engineer to understand,
+develop, debug, and fix the Offline UPI Mesh Network project without needing
+external chat history.
+
+--------------------------------------------------------------------------------
+TABLE OF CONTENTS
+--------------------------------------------------------------------------------
+1. Executive Summary & Core Concept
+2. System Architecture & Codebase Layout
+3. Deep Inspection: Why "It Does Not Really Work" (Bugs & Root Causes)
+4. Concrete Fixes & Code Diffs
+5. Cryptography Specification (Hybrid RSA-OAEP + AES-GCM)
+6. BLE Mesh Framing & Transport Protocol
+7. Backend API Contract & Data Models
+8. Chronological Historical Bug Log
+9. Developer Persona & Working Guidelines (Rex)
+
+================================================================================
+1. EXECUTIVE SUMMARY & CORE CONCEPT
+================================================================================
+Offline UPI Mesh Network is a proof-of-concept payment system built as an
+advanced portfolio / interview project (targeting Big 4 and tier-1 investment
+banks like Barclays).
+
+The Core Problem:
+In standard UPI (Unified Payments Interface), payments require an active cellular
+or Wi-Fi internet connection to contact the bank's core banking server. If the
+sender is in a basement, remote area, disaster zone, or has depleted mobile data,
+the transaction immediately fails.
+
+The Solution:
+- If the sender has internet: The app sends the encrypted payment directly to
+  the bank (fast path, zero Bluetooth latency).
+- If the sender is offline: The sender's phone encrypts the payment with the
+  bank's RSA public key + a per-transaction AES-256 key generated purely offline.
+- The phone transmits the opaque encrypted blob over Bluetooth Low Energy (BLE)
+  hop-by-hop to any nearby device acting as a mesh bridge.
+- The intermediate carrier phone CANNOT read, alter, or forge the payment details
+  (amount, sender, receiver). It merely acts as a "digital mule".
+- Once any device in the mesh reaches an internet connection, it automatically
+  forwards the encrypted packet to the Spring Boot backend (`/api/bridge/ingest`).
+- The bank decrypts the instruction, verifies freshness, checks idempotency via
+  a SHA-256 hash of the ciphertext, checks account balances, and settles the funds.
+
+Current State:
+- Backend: Fully working. Tested with Spring Boot tests (`CryptoRoundTripTest`,
+  `IdempotencyConcurrencyTest` passing 100%).
+- Flutter Client: Online payments work. Offline BLE mesh relay fails or behaves
+  unreliably on real Android hardware due to specific, identifiable defects in
+  BLE MTU negotiation, GATT service lifecycle cleanup, cleartext HTTP blocking,
+  and reassembly error handling.
+
+================================================================================
+2. SYSTEM ARCHITECTURE & CODEBASE LAYOUT
+================================================================================
+
+Project Root: c:\Users\Satish Patil\Desktop\projects\bitmap\Mesh-UPI\
+├── flutter-app/              # Flutter client (Android/iOS)
+└── upi-mesh-backend/         # Spring Boot backend (Bank server)
+
+A. FLUTTER APP (`flutter-app`) — Clean Architecture + Riverpod:
+lib/
+  core/
+    constants/app_constants.dart      # Endpoints, BLE UUIDs, timeouts, packet enums
+    network/dio_client.dart           # Dio HTTP client, error mapping, connection test
+    network/connectivity_service.dart # Online/offline detection & restoration streams
+    permissions/permission_service.dart# Android BLE scan/connect/advertise permissions
+    theme/app_theme.dart              # Material 3 light theme & status colors
+    utils/result.dart                 # Sealed Result<T> / AppFailure error handling
+  domain/
+    entities/                         # Pure Dart: AppUser, Session, MeshPacket, etc.
+    repositories/                     # Interfaces: AuthRepository, BleTransport, etc.
+  data/
+    crypto/hybrid_crypto_service.dart # RSA-OAEP + AES-GCM-256 encryption engine
+    ble/ble_protocol.dart             # Framing (META, CHUNK, COMPLETE, ACK, NACK)
+    ble/ble_transport_impl.dart       # UniversalBle implementation (Central + Peripheral)
+    datasources/remote/               # Dio HTTP calls (Auth, Bridge, Users, Ledger)
+    datasources/local/                # Hive persistence (Auth, Packets)
+    local/hive_boxes.dart             # Hive box registration & startup initialization
+    repositories/                     # Implementation of domain interfaces
+  presentation/
+    providers/                        # Riverpod controllers & state notifiers
+    screens/
+      auth/                           # Login & Registration screens (+ server config)
+      dashboard/                      # Status cards (BT, Internet, Backend, Mesh)
+      users/                          # User directory & Tap-to-Pay
+      payment/                        # Send Payment & Receive (Mesh node) screens
+      history/                        # Packet tracking & manual upload retry
+      account/                        # Real bank balance & transaction ledger
+    home_shell.dart                   # Bottom navigation shell
+  main.dart                           # Entrypoint, Hive init, auto-upload listener
+
+B. BACKEND (`upi-mesh-backend`) — Spring Boot 3.3.5 (Java 21):
+Port: 8081 (configured in application.properties)
+Database: H2 in-memory (jdbc:h2:mem:upimesh), console at /h2-console
+Key persistence: ./server-keypair.dat (RSA keypair survives DB restarts)
+Structure:
+src/main/java/com/demo/upimesh/
+  model/          # JPA: Account, Transaction; POJOs: MeshPacket, PaymentInstruction
+  repository/     # AccountRepository, TransactionRepository (Spring Data JPA)
+  crypto/         # HybridCryptoService (decryption), ServerKeyHolder (RSA 2048-bit)
+  service/        # BridgeIngestionService, IdempotencyService, SettlementService
+  controller/     # AuthController, UserController, AccountController, BridgeController
+  dto/            # DTOs: LoginRequest, RegisterRequest, UserResponse, AuthResponse
+  config/         # CorsConfig, GlobalExceptionHandler, SecurityBeansConfig (BCrypt)
+
+================================================================================
+3. DEEP INSPECTION: WHY "IT DOES NOT REALLY WORK" (BUGS & ROOT CAUSES)
+================================================================================
+
+--------------------------------------------------------------------------------
+BUG 1: Missing MTU Negotiation in `BleTransportImpl.sendPacket()` [CRITICAL]
+--------------------------------------------------------------------------------
+Location: `lib/data/ble/ble_transport_impl.dart`, lines 122-153.
+Cause:
+Default BLE ATT MTU is 23 bytes (which leaves only 20 usable bytes of GATT
+payload per write).
+In `ble_protocol.dart`, chunks are 180 bytes (`BleProtocolConstants.chunkPayloadSize`),
+and frames are 185 bytes (`BleFrame.buildChunk`: 1 type byte + 4 index bytes + 180 bytes).
+META frames are ~120-150 bytes.
+Although documentation in `context.md` claimed `device.requestMtu(517)` was added,
+deep inspection proves `requestMtu(517)` was NEVER actually inserted into
+`ble_transport_impl.dart`!
+Effect:
+Writing 185 bytes on an unnegotiated 23-byte MTU causes Android native BluetoothGatt
+to silently truncate writes to 20 bytes or reject them. The receiver receives
+truncated chunks, reassembly fails with checksum mismatch, and the receiver sends
+a NACK or times out.
+
+--------------------------------------------------------------------------------
+BUG 2: Android GATT Service Leftover Leak on ReceiveScreen [CRITICAL]
+--------------------------------------------------------------------------------
+Location: `lib/data/ble/ble_transport_impl.dart`, `stopReceiving()` (lines 275-281).
+Cause:
+When the user exits `ReceiveScreen`, `stopReceiving()` is called. It calls:
+`uble.UniversalBlePeripheral.stopAdvertising()`, but it NEVER calls:
+`uble.UniversalBlePeripheral.clearServices()`.
+Effect:
+The custom GATT service (`6f1e0001-...`) remains registered inside Android's
+BluetoothGattServer. When the user navigates back to `ReceiveScreen`, `startReceiving()`
+calls `uble.UniversalBlePeripheral.addService()`. Android rejects duplicate service
+addition, throwing "service-add-failed" or timing out intermittently.
+
+--------------------------------------------------------------------------------
+BUG 3: Android Cleartext HTTP Traffic Blocked by Default [CRITICAL]
+--------------------------------------------------------------------------------
+Location: `android/app/src/main/AndroidManifest.xml`, line 40 `<application>`.
+Cause:
+On Android 9 (API 28) and newer, cleartext HTTP (`http://...`) is blocked by default.
+The backend runs at `http://192.168.x.x:8081` (plain HTTP, not HTTPS).
+In `AndroidManifest.xml`, `android:usesCleartextTraffic="true"` is missing from
+the `<application>` element.
+Effect:
+When tested on real Android devices (such as Google Pixel 8a on Android 14), any
+attempt to reach the backend over LAN HTTP immediately throws `IOException: Cleartext
+HTTP traffic to 192.168.x.x not permitted`. The device cannot fetch `/api/server-key`
+to prime the offline cache, nor can a bridge node upload packets.
+
+--------------------------------------------------------------------------------
+BUG 4: Unhandled PlatformException in `setWriteRequestHandlers` [HIGH]
+--------------------------------------------------------------------------------
+Location: `lib/data/ble/ble_transport_impl.dart`, lines 237-261.
+Cause:
+In `setWriteRequestHandlers`, `UniversalBlePeripheral.updateCharacteristicValue`
+is invoked to send ACK/NACK notifications back to `deviceId`.
+In `UniversalBlePeripheralPlugin.kt`, if the central disconnected or is not found
+in `bluetoothDevicesMap`, it throws `Exception("Device not found")`.
+The Dart handler only wraps the call with `on FormatException`. Any platform
+exception throws uncaught and disrupts the handler stream.
+
+--------------------------------------------------------------------------------
+BUG 5: Reassembler State Leaks Across Aborted Transfers [HIGH]
+--------------------------------------------------------------------------------
+Location: `lib/data/ble/ble_transport_impl.dart` & `lib/data/ble/ble_protocol.dart`.
+Cause:
+`_reassembler` is a singleton instance. If a sender connects, sends a META frame,
+and disconnects/times out without sending all chunks, `_reassembler` holds the stale
+`packetId`, expected chunks, and chunk map.
+When a new sender connects, if a stray chunk or frame arrives out of sequence, it
+corrupts the session. `_reassembler.reset()` must be guaranteed on new connection
+and transfer start.
+
+--------------------------------------------------------------------------------
+BUG 6: Auto-Upload Does Not Fire on Startup While Online [MEDIUM]
+--------------------------------------------------------------------------------
+Location: `lib/main.dart`, line 40 & `lib/core/network/connectivity_service.dart`.
+Cause:
+`main.dart` listens to `connectivityServiceProvider.onConnectivityRestored`.
+`onConnectivityRestored` only emits on transitions from offline to online.
+If the phone is opened when ALREADY connected to Wi-Fi/cellular, `onConnectivityRestored`
+never triggers, and pending packets stored in Hive wait indefinitely until connectivity
+is manually toggled or the user clicks "Retry" in History.
+
+--------------------------------------------------------------------------------
+BUG 7: Weak Pseudo-Random Seed in `HybridCryptoService.dart` [SECURITY]
+--------------------------------------------------------------------------------
+Location: `lib/data/crypto/hybrid_crypto_service.dart`, lines 20-25.
+Cause:
+`_buildSecureRandom()` seeds FortunaRandom using:
+`List<int>.generate(32, (_) => DateTime.now().microsecondsSinceEpoch % 256)`
+In a tight loop, all 32 bytes can be identical or correlate directly with the
+timestamp. Although AES keys use `_aesGcm.newSecretKey()` (secure), the IVs
+generated from `_secureRandom` suffer from low entropy. It should use
+`Random.secure()` from `dart:math`.
+
+--------------------------------------------------------------------------------
+BUG 8: Duplicate & Unused Imports in Dart Files [HYGIENE]
+--------------------------------------------------------------------------------
+Location:
+- `lib/domain/repositories/ble_transport.dart`: duplicate imports on lines 4-5.
+- `lib/domain/repositories/packet_repository.dart`: duplicate imports on lines 4-5.
+- Unused imports in `payment_provider.dart`, `auth_provider.dart`, `users_provider.dart`.
+- Accidental garbage files in root directory: `how --name-only c20f5dc` and `tatus`.
+
+================================================================================
+4. CONCRETE FIXES & CODE DIFFS
+================================================================================
+
+Fix 1: Add MTU Negotiation in `sendPacket()` (`ble_transport_impl.dart`)
+--------------------------------------------------------------------------------
+Find in `lib/data/ble/ble_transport_impl.dart` around line 128:
+```dart
+    try {
+      await device.discoverServices();
+      await Future.delayed(const Duration(milliseconds: 300));
+```
+Replace with:
+```dart
+    try {
+      // Negotiate maximum MTU (517 is Android max) so 185-byte frames aren't truncated
+      try {
+        await device.requestMtu(517);
+        await Future.delayed(const Duration(milliseconds: 200));
+      } catch (_) {
+        // Fallback for platforms that don't support explicit MTU requests
+      }
+
+      await device.discoverServices();
+      await Future.delayed(const Duration(milliseconds: 300));
+```
+
+Fix 2: Clear GATT Services on Stop Receiving (`ble_transport_impl.dart`)
+--------------------------------------------------------------------------------
+Find in `lib/data/ble/ble_transport_impl.dart` around line 275:
+```dart
+  @override
+  Future<void> stopReceiving() async {
+    if (_isAdvertising) {
+      await uble.UniversalBlePeripheral.stopAdvertising();
+      _isAdvertising = false;
+    }
+    _reassembler.reset();
+  }
+```
+Replace with:
+```dart
+  @override
+  Future<void> stopReceiving() async {
+    if (_isAdvertising) {
+      try {
+        await uble.UniversalBlePeripheral.stopAdvertising();
+      } catch (_) {}
+      _isAdvertising = false;
+    }
+    try {
+      await uble.UniversalBlePeripheral.clearServices();
+    } catch (_) {}
+    _reassembler.reset();
+  }
+```
+And also add `await uble.UniversalBlePeripheral.clearServices();` right before
+`_withServiceAddRetry(...)` in `_startAdvertisingAndListening()`.
+
+Fix 3: Enable Cleartext HTTP in `AndroidManifest.xml`
+--------------------------------------------------------------------------------
+Find in `android/app/src/main/AndroidManifest.xml` around line 40:
+```xml
+    <application
+        android:label="upi_mesh_app"
+        android:name="${applicationName}"
+        android:icon="@mipmap/ic_launcher">
+```
+Replace with:
+```xml
+    <application
+        android:label="upi_mesh_app"
+        android:name="${applicationName}"
+        android:icon="@mipmap/ic_launcher"
+        android:usesCleartextTraffic="true">
+```
+
+Fix 4: Safely Catch Exceptions in Peripheral Write Request Handler
+--------------------------------------------------------------------------------
+Find in `lib/data/ble/ble_transport_impl.dart` around line 237:
+```dart
+      uble.UniversalBlePeripheral.setWriteRequestHandlers((deviceId, characteristicId, offset, value) {
+        if (characteristicId.toLowerCase() != _transferCharUuid.toLowerCase() || value == null) {
+          return uble.PeripheralWriteRequestResult();
+        }
+        try {
+          final packet = _reassembler.handleFrame(value);
+          if (packet != null) {
+            uble.UniversalBlePeripheral.updateCharacteristicValue(
+              characteristicId: _ackCharUuid,
+              value: BleFrame.buildAck(packet.packetId),
+              deviceId: deviceId,
+            );
+            _receivedController.add(packet);
+          }
+        } on FormatException {
+          final failedId = _reassembler.packetId ?? '';
+          uble.UniversalBlePeripheral.updateCharacteristicValue(
+            characteristicId: _ackCharUuid,
+            value: BleFrame.buildNack(failedId),
+            deviceId: deviceId,
+          );
+          _reassembler.reset();
+        }
+        return uble.PeripheralWriteRequestResult();
+      });
+```
+Wrap all `updateCharacteristicValue` calls in `try ... catch (_)` so disconnected
+client errors don't crash the handler.
+
+Fix 5: Upload Pending on App Startup If Online (`main.dart`)
+--------------------------------------------------------------------------------
+In `lib/main.dart` `initState()`, add:
+```dart
+    ref.read(connectivityServiceProvider).isOnline.then((online) {
+      if (online) {
+        ref.read(packetRepositoryProvider).uploadAllPending();
+      }
+    });
+```
+
+Fix 6: Use Cryptographically Secure Random in `HybridCryptoService.dart`
+--------------------------------------------------------------------------------
+In `lib/data/crypto/hybrid_crypto_service.dart`, replace `_buildSecureRandom()`:
+```dart
+  static pc.SecureRandom _buildSecureRandom() {
+    final secureRandom = pc.FortunaRandom();
+    final random = math.Random.secure();
+    final seedSource = List<int>.generate(32, (_) => random.nextInt(256));
+    secureRandom.seed(pc.KeyParameter(Uint8List.fromList(seedSource)));
+    return secureRandom;
+  }
+```
+
+================================================================================
+5. CRYPTOGRAPHY SPECIFICATION
+================================================================================
+Hybrid encryption mirrors TLS / PGP standards:
+
+Wire Format (Base64-encoded string):
+[ 256 bytes RSA-wrapped AES key ][ 12 bytes AES-GCM IV ][ N bytes Ciphertext + 16 bytes GCM Tag ]
+
+Parameters (Strict Agreement Required):
+- RSA: 2048-bit key.
+  Transformation: "RSA/ECB/OAEPWithSHA-256AndMGF1Padding"
+  OAEP Digest: SHA-256
+  MGF1 Digest: SHA-256
+- AES: AES-256-GCM.
+  Transformation: "AES/GCM/NoPadding"
+  Key size: 256 bits (32 bytes)
+  IV size: 96 bits (12 bytes)
+  Tag length: 128 bits (16 bytes)
+
+Key Lifecycle:
+1. Bank Server generates RSA-2048 keypair on first boot and saves to `server-keypair.dat`.
+2. Client fetches public key once via `GET /api/server-key` while online and stores
+   in Hive box `server_key_box`.
+3. Client creates transactions completely offline:
+   - Generates random AES-256 key locally.
+   - Encrypts PaymentInstruction JSON using AES-GCM.
+   - Encrypts AES key using cached RSA public key with OAEP (SHA-256).
+   - Concatenates bytes and encodes as Base64.
+4. Idempotency Key: SHA-256 hex string of the Base64 ciphertext string.
+
+================================================================================
+6. BLE MESH FRAMING & TRANSPORT PROTOCOL
+================================================================================
+GATT Service & Characteristics:
+- Service UUID:           6f1e0001-b5de-4c3c-8a9a-2e6f7a1c9d10
+- Transfer Char UUID:     6f1e0002-b5de-4c3c-8a9a-2e6f7a1c9d10 (Write without response)
+- Ack Char UUID:          6f1e0003-b5de-4c3c-8a9a-2e6f7a1c9d10 (Notify / Read)
+
+Chunk Framing (`BleFrame`):
+- META Frame (0x00):     [0x00][UTF-8 JSON: {packetId, totalChunks, totalBytes, sha256}]
+- CHUNK Frame (0x01):    [0x01][UInt32 Big-Endian Index][Up to 180 bytes chunk payload]
+- COMPLETE Frame (0x02): [0x02][UTF-8 packetId]
+- ACK Frame (0x10):      [0x10][UTF-8 packetId]
+- NACK Frame (0x11):     [0x11][UTF-8 packetId]
+
+Transmission Flow:
+1. Sender requests MTU 517 and discovers services.
+2. Sender subscribes to notifications on Ack Characteristic.
+3. Sender writes META frame, then CHUNK frames in order (40ms pacing), then COMPLETE.
+4. Receiver collects chunks, checks chunk count on COMPLETE, verifies SHA-256 hash.
+5. If checksum matches: Receiver stores packet in Hive (`received`) and notifies ACK (0x10).
+6. If corrupted: Receiver notifies NACK (0x11) and discards partial data.
+
+================================================================================
+7. BACKEND API CONTRACT & DATA MODELS
+================================================================================
+Base URL: http://<host>:8081
+
+Endpoints:
+- POST /api/auth/register
+  Body: {name, email, mobile, upiId, password} -> 201 Created / 409 Conflict
+- POST /api/auth/login
+  Body: {upiId, password} -> 200 {token, upiId, name, email, mobile} / 401 Unauthorized
+- GET /api/users?search=
+  Returns: List of {upiId, name, email, mobile}
+- GET /api/server-key
+  Returns: {"publicKey": "<base64 X.509 DER RSA public key>"}
+- POST /api/bridge/ingest
+  Headers: X-Bridge-Node-Id, X-Hop-Count
+  Body: {packetId, ttl, createdAt, ciphertext}
+  Response: {outcome, packetHash, reason, transactionId}
+  Outcomes: "SETTLED" | "DUPLICATE_DROPPED" | "INVALID"
+- GET /api/accounts
+  Returns: List of {upiId, name, balance}
+- GET /api/transactions
+  Returns: Last 50 settled transactions
+
+Demo Accounts (Seeded fresh on startup):
+- alice@demo (₹5,000)
+- bob@demo   (₹1,000)
+- carol@demo (₹2,500)
+- dave@demo  (₹500)
+- eve@demo   (₹1,500)
+Password for all: demo1234
+
+================================================================================
+8. CHRONOLOGICAL HISTORICAL BUG LOG
+================================================================================
+1. Result name collision between `flutter_reactive_ble` and app's `Result<T>`.
+   Fix: Prefix third-party package imports.
+2. Missing domain imports for `PacketStatus` and `AppFailure`.
+3. Android 12+ Bluetooth permission false-denial due to `ACCESS_FINE_LOCATION`
+   `maxSdkVersion="30"`. Fix: Separate legacy location from Android 12+ scan/connect.
+4. "Internet: Checking..." stuck forever on Dashboard due to `connectivity_plus`
+   stream missing initial state. Fix: Seed stream using `checkConnectivity()`.
+5. Misleading "No internet" error when backend address is unreachable.
+   Fix: Differentiate device connectivity from server reachability in Dio error mapper.
+6. Windows Firewall blocking inbound port 8081. Profile set to Private.
+7. RSA-OAEP digest mismatch: Both sides finalized on SHA-256 for OAEP and MGF1.
+8. `flutter_ble_peripheral` deprecated. Switched to `universal_ble` (^2.1.1).
+9. Flutter / Dart SDK upgrade lock issues on Windows. Cleared `flutter/bin/cache`.
+10. `getCharacteristic` signature order mismatch.
+11. BLE advertising packet exceeding 31 bytes limit. Removed local name from advertisement.
+12. `supportsPeripheralMode` false-negative check on OnePlus Nord 5. Removed pre-check.
+13. `WRITE_REQUEST_BUSY` errors. Added retry with backoff and settle delay.
+14. Silent 30s timeout on `write(withResponse: true)`. Switched to `withResponse: false`.
+15. Checksum mismatch due to missing MTU negotiation. (Resolved by Fix 1 above).
+16. Intermittent `service-add-failed` on GATT registration. (Resolved by Fix 2 above).
+17. Dart `copyWith` unable to set `lastError` to null. Added `clearLastError` flag.
+18. Offline packet creation failed on fresh device due to missing cached public key.
+    Added Dashboard offline readiness status card and manual "Prepare" button.
+19. "Cannot use ref after widget was disposed" crash in `ReceiveScreen`. Captured instances in `initState`.
+20. Unhandled `PaymentStep.uploadingDirectly` switch crash. Added UI state.
+21. Online payments routed over Bluetooth unnecessarily. Added online fast-path.
+
+================================================================================
+9. DEVELOPER PERSONA & WORKING GUIDELINES (REX)
+================================================================================
+- Testing Environment: Physical devices (OnePlus Nord 5, Google Pixel 8a).
+- Working Style: Prefers small, targeted code diffs with exact search/replace blocks.
+- Communication: Plain-language explanations with concrete code references.
+- Honest Uncertainty: Never guess API signatures or parameters. Look up real signatures
+  in the installed package or ask directly.
+- Objective: Portfolio & interview excellence for technical interviews (Barclays / Big 4).
+================================================================================
+
