@@ -22,10 +22,6 @@ class BleTransportImpl implements BleTransport {
   final String _transferCharUuid = BleProtocolConstants.transferCharacteristicUuid;
   final String _ackCharUuid = BleProtocolConstants.ackCharacteristicUuid;
 
-  /// Scanning only hands us BleDevice objects transiently through a stream,
-  /// but sendPacket() is called later by deviceId string — so discovered
-  /// devices are cached here to call instance methods (connect,
-  /// discoverServices, getCharacteristic) on them when needed.
   final Map<String, uble.BleDevice> _discoveredDevices = {};
 
   final _reassembler = BleFrameReassembler();
@@ -107,13 +103,6 @@ class BleTransportImpl implements BleTransport {
     return controller.stream;
   }
 
-  /// Android's BLE stack allows only ONE GATT operation in flight per
-  /// connection at a time — issuing a second one before the first has
-  /// fully settled at the hardware level (even if awaited correctly in
-  /// Dart) gets rejected with WRITE_REQUEST_BUSY. This wraps any single
-  /// GATT operation (a characteristic write, a notification subscribe)
-  /// with a short retry-with-backoff specifically for that error, rather
-  /// than failing the whole transfer on the first busy signal.
   Future<T> _withBusyRetry<T>(Future<T> Function() operation, {int maxAttempts = 4}) async {
     for (var attempt = 0; attempt < maxAttempts; attempt++) {
       try {
@@ -138,10 +127,6 @@ class BleTransportImpl implements BleTransport {
 
     try {
       await device.discoverServices();
-      // Give Android's BLE stack a moment to fully settle after service
-      // discovery before the first GATT operation — issuing one
-      // immediately is a common trigger for WRITE_REQUEST_BUSY even when
-      // everything is correctly awaited in Dart.
       await Future.delayed(const Duration(milliseconds: 300));
 
       final transferChar = await device.getCharacteristic(_transferCharUuid, service: _serviceUuid);
@@ -160,33 +145,34 @@ class BleTransportImpl implements BleTransport {
 
       final frames = BleFrame.framesFor(packet);
       for (final frame in frames) {
-        // withResponse:false deliberately — "with response" depends on the
-        // peripheral sending a GATT-level ack for every single chunk, which
-        // depends on universal_ble's Android peripheral implementation
-        // handling it correctly and promptly. That's the least mature part
-        // of this whole plugin ecosystem, and a stalled/dropped GATT ack
-        // was hanging every transfer until the 30s timeout fired with no
-        // useful error. We don't need it anyway — BleFrame's own ACK/NACK
-        // (over the separate ack characteristic) is our real delivery
-        // confirmation. The small delay below keeps chunk writes from
-        // outrunning the peripheral's buffer, since "without response"
-        // writes get no automatic flow control; if a chunk is still lost,
-        // the receiver's checksum catches it safely (NACK, not corruption).
         await _withBusyRetry(
           () => transferChar.write(frame, withResponse: false).timeout(BleProtocolConstants.transferTimeout),
         );
-        await Future.delayed(const Duration(milliseconds: 30));
+        await Future.delayed(const Duration(milliseconds: 40));
       }
 
-      final delivered = await ackCompleter.future.timeout(
-        BleProtocolConstants.transferTimeout,
-        onTimeout: () => false,
-      );
+      bool? delivered;
+      try {
+        delivered = await ackCompleter.future.timeout(BleProtocolConstants.transferTimeout);
+      } on TimeoutException {
+        delivered = null;
+      }
       await ackSub.cancel();
 
-      if (!delivered) {
+      if (delivered == null) {
         return Result.failure(
-          const AppFailure(FailureType.packetCorrupted, 'Receiver rejected the packet (checksum mismatch or no ack).'),
+          const AppFailure(
+            FailureType.connectionTimeout,
+            'No response from the receiver. It may have lost the connection, or the Receiving screen closed mid-transfer.',
+          ),
+        );
+      }
+      if (delivered == false) {
+        return Result.failure(
+          const AppFailure(
+            FailureType.packetCorrupted,
+            'Receiver rejected the packet — a chunk was lost or corrupted in transit. Try again.',
+          ),
         );
       }
       return Result.success(null);
@@ -194,6 +180,8 @@ class BleTransportImpl implements BleTransport {
       return Result.failure(const AppFailure(FailureType.connectionTimeout, 'BLE transfer timed out.'));
     } catch (e) {
       return Result.failure(AppFailure(FailureType.deviceDisconnected, 'BLE transfer failed: $e', cause: e));
+    } finally {
+      await device.disconnect();
     }
   }
 
@@ -205,13 +193,6 @@ class BleTransportImpl implements BleTransport {
     return _receivedController.stream;
   }
 
-  /// "service-add-failed / Service add timed out" is a documented,
-  /// intermittently-flaky Android GATT-server registration failure —
-  /// commonly triggered by leftover native state from a previous
-  /// advertise/service session that wasn't fully torn down (e.g. rapidly
-  /// reopening the Receiving screen during testing). It's transient, not
-  /// permanent, so retry with backoff instead of surfacing it as a hard
-  /// failure on the first attempt.
   Future<void> _withServiceAddRetry(Future<void> Function() operation, {int maxAttempts = 3}) async {
     for (var attempt = 0; attempt < maxAttempts; attempt++) {
       try {
@@ -226,17 +207,6 @@ class BleTransportImpl implements BleTransport {
 
   Future<void> _startAdvertisingAndListening() async {
     try {
-      // Deliberately NOT gating on caps.supportsPeripheralMode here. Some
-      // capability checks on Android internally use
-      // BluetoothAdapter.isMultipleAdvertisementSupported(), which checks
-      // something stricter than plain single-advertisement support and is
-      // documented to return false on real hardware that can advertise fine
-      // (see AltBeacon/android-beacon-library#266). Rather than trust a
-      // pre-check that can false-negative, let the actual startAdvertising()
-      // call below be the real test — if the hardware genuinely can't
-      // advertise, that call fails with a specific error instead of a
-      // generic "not supported" guess before we've even tried.
-
       final readiness = await uble.UniversalBlePeripheral.getAvailabilityState();
       if (readiness != uble.PeripheralReadinessState.ready) {
         _receivedController.addError(
@@ -279,8 +249,6 @@ class BleTransportImpl implements BleTransport {
             _receivedController.add(packet);
           }
         } on FormatException {
-          // Corrupted transfer — NACK the sender and drop it silently rather
-          // than crashing or accepting a bad packet.
           final failedId = _reassembler.packetId ?? '';
           uble.UniversalBlePeripheral.updateCharacteristicValue(
             characteristicId: _ackCharUuid,
@@ -292,24 +260,16 @@ class BleTransportImpl implements BleTransport {
         return uble.PeripheralWriteRequestResult();
       });
 
-      // No localName here deliberately — flags (3B) + our 128-bit service UUID
-      // (18B) + a name would blow past the 31-byte legacy BLE advertising
-      // packet limit, which can silently drop the service UUID itself from
-      // the broadcast. Since scanForPeers() filters by service UUID, that
-      // would mean the sender never finds this device at all, at any range —
-      // that's the bug this fixes. The name isn't needed: DiscoveredPeer
-      // already falls back to showing the raw device ID when name is null.
       await uble.UniversalBlePeripheral.startAdvertising(
         services: [_serviceUuid],
       );
       _isAdvertising = true;
     } catch (e) {
-      // Any real failure — including startAdvertising() itself throwing —
-      // now surfaces as a proper stream error instead of becoming an
-      // unhandled async exception that's easy to miss in logs.
       _receivedController.addError(StateError('Could not start receiving: $e'));
     }
   }
+
+//disconnect + split error messages
 
   @override
   Future<void> stopReceiving() async {
