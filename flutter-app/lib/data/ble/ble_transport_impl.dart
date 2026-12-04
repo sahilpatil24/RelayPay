@@ -126,6 +126,14 @@ class BleTransportImpl implements BleTransport {
     }
 
     try {
+      // Negotiate maximum MTU (517 is Android's upper limit) so 185-byte frames are not truncated
+      try {
+        await device.requestMtu(517);
+        await Future.delayed(const Duration(milliseconds: 200));
+      } catch (_) {
+        // Best-effort fallback on platforms where MTU negotiation is handled automatically
+      }
+
       await device.discoverServices();
       await Future.delayed(const Duration(milliseconds: 300));
 
@@ -215,6 +223,10 @@ class BleTransportImpl implements BleTransport {
         return;
       }
 
+      try {
+        await uble.UniversalBlePeripheral.clearServices();
+      } catch (_) {}
+
       await _withServiceAddRetry(() => uble.UniversalBlePeripheral.addService(
         uble.BlePeripheralService(
           uuid: _serviceUuid,
@@ -241,20 +253,26 @@ class BleTransportImpl implements BleTransport {
         try {
           final packet = _reassembler.handleFrame(value);
           if (packet != null) {
-            uble.UniversalBlePeripheral.updateCharacteristicValue(
-              characteristicId: _ackCharUuid,
-              value: BleFrame.buildAck(packet.packetId),
-              deviceId: deviceId,
-            );
+            try {
+              uble.UniversalBlePeripheral.updateCharacteristicValue(
+                characteristicId: _ackCharUuid,
+                value: BleFrame.buildAck(packet.packetId),
+                deviceId: deviceId,
+              );
+            } catch (_) {}
             _receivedController.add(packet);
           }
         } on FormatException {
           final failedId = _reassembler.packetId ?? '';
-          uble.UniversalBlePeripheral.updateCharacteristicValue(
-            characteristicId: _ackCharUuid,
-            value: BleFrame.buildNack(failedId),
-            deviceId: deviceId,
-          );
+          try {
+            uble.UniversalBlePeripheral.updateCharacteristicValue(
+              characteristicId: _ackCharUuid,
+              value: BleFrame.buildNack(failedId),
+              deviceId: deviceId,
+            );
+          } catch (_) {}
+          _reassembler.reset();
+        } catch (_) {
           _reassembler.reset();
         }
         return uble.PeripheralWriteRequestResult();
@@ -274,9 +292,14 @@ class BleTransportImpl implements BleTransport {
   @override
   Future<void> stopReceiving() async {
     if (_isAdvertising) {
-      await uble.UniversalBlePeripheral.stopAdvertising();
+      try {
+        await uble.UniversalBlePeripheral.stopAdvertising();
+      } catch (_) {}
       _isAdvertising = false;
     }
+    try {
+      await uble.UniversalBlePeripheral.clearServices();
+    } catch (_) {}
     _reassembler.reset();
   }
 
