@@ -40,6 +40,13 @@ class _UpiMeshAppState extends ConsumerState<UpiMeshApp> {
     _reconnectSub = ref.read(connectivityServiceProvider).onConnectivityRestored.listen((_) {
       ref.read(packetRepositoryProvider).uploadAllPending();
     });
+
+    // Also trigger immediately on startup if the device is already online
+    ref.read(connectivityServiceProvider).isOnline.then((online) {
+      if (online) {
+        ref.read(packetRepositoryProvider).uploadAllPending();
+      }
+    });
   }
 
   @override
