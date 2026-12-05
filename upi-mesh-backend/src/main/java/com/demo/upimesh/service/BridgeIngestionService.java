@@ -4,6 +4,7 @@ import com.demo.upimesh.crypto.HybridCryptoService;
 import com.demo.upimesh.model.MeshPacket;
 import com.demo.upimesh.model.PaymentInstruction;
 import com.demo.upimesh.model.Transaction;
+import com.demo.upimesh.exception.SettlementException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -69,8 +70,18 @@ public class BridgeIngestionService {
             }
 
             // ---- Settle ----
-            Transaction tx = settlement.settle(instruction, packetHash, bridgeNodeId, hopCount);
-            return IngestResult.settled(packetHash, tx);
+            try {
+                Transaction tx = settlement.settle(instruction, packetHash, bridgeNodeId, hopCount);
+                return IngestResult.settled(packetHash, tx);
+            } catch (SettlementException e) {
+                idempotency.release(packetHash);
+                return IngestResult.invalid(packetHash, e.getMessage());
+            } catch (Exception e) {
+                // A failed settlement must not poison the idempotency cache. The
+                // transaction is rolled back, so retrying this exact packet is safe.
+                idempotency.release(packetHash);
+                throw e;
+            }
 
         } catch (Exception e) {
             log.error("Ingestion error: {}", e.getMessage(), e);

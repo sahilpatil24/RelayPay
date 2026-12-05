@@ -4,6 +4,8 @@ import com.demo.upimesh.crypto.HybridCryptoService;
 import com.demo.upimesh.crypto.ServerKeyHolder;
 import com.demo.upimesh.model.MeshPacket;
 import com.demo.upimesh.model.PaymentInstruction;
+import com.demo.upimesh.model.Account;
+import com.demo.upimesh.repository.AccountRepository;
 import com.demo.upimesh.service.BridgeIngestionService;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -29,6 +31,7 @@ class IdempotencyConcurrencyTest {
     @Autowired private HybridCryptoService crypto;
     @Autowired private ServerKeyHolder serverKey;
     @Autowired private BridgeIngestionService ingestion;
+    @Autowired private AccountRepository accounts;
 
     @Test
     void samePacketDeliveredConcurrentlySettlesExactlyOnce() throws Exception {
@@ -75,5 +78,60 @@ class IdempotencyConcurrencyTest {
 
         assertEquals(1, settledCount.get(), "Exactly one thread should settle the payment");
         assertEquals(threadCount - 1, duplicateCount.get(), "The rest should be dropped as duplicates");
+    }
+
+    @Test
+    void failedSettlementCanBeRetriedAfterTheAccountIsFunded() throws Exception {
+        Account sender = accounts.findByUpiId("alice@demo").orElseThrow();
+        BigDecimal initialBalance = sender.getBalance();
+        BigDecimal amount = initialBalance.add(new BigDecimal("1.00"));
+
+        PaymentInstruction instruction = new PaymentInstruction();
+        instruction.setSender("alice@demo");
+        instruction.setReceiver("bob@demo");
+        instruction.setAmount(amount);
+        instruction.setNonce(UUID.randomUUID().toString());
+        instruction.setSignedAt(System.currentTimeMillis());
+
+        MeshPacket packet = new MeshPacket();
+        packet.setPacketId(UUID.randomUUID().toString());
+        packet.setTtl(5);
+        packet.setCreatedAt(System.currentTimeMillis());
+        packet.setCiphertext(crypto.encrypt(instruction, serverKey.getPublicKey()));
+
+        var rejected = ingestion.ingest(packet, "retry-test", 1);
+        assertEquals("INVALID", rejected.outcome());
+
+        sender.setBalance(initialBalance.add(amount));
+        accounts.saveAndFlush(sender);
+        var retried = ingestion.ingest(packet, "retry-test", 1);
+
+        assertEquals("SETTLED", retried.outcome());
+        Account restoredSender = accounts.findByUpiId("alice@demo").orElseThrow();
+        assertEquals(0, initialBalance.compareTo(restoredSender.getBalance()));
+    }
+
+    @Test
+    void rejectsSubCentAmountsAndSelfTransfers() throws Exception {
+        for (var testCase : new Object[][] {
+                {"bob@demo", new BigDecimal("0.001")},
+                {"alice@demo", new BigDecimal("1.00")}
+        }) {
+            PaymentInstruction instruction = new PaymentInstruction();
+            instruction.setSender("alice@demo");
+            instruction.setReceiver((String) testCase[0]);
+            instruction.setAmount((BigDecimal) testCase[1]);
+            instruction.setNonce(UUID.randomUUID().toString());
+            instruction.setSignedAt(System.currentTimeMillis());
+
+            MeshPacket packet = new MeshPacket();
+            packet.setPacketId(UUID.randomUUID().toString());
+            packet.setTtl(5);
+            packet.setCreatedAt(System.currentTimeMillis());
+            packet.setCiphertext(crypto.encrypt(instruction, serverKey.getPublicKey()));
+
+            var result = ingestion.ingest(packet, "validation-test", 1);
+            assertEquals("INVALID", result.outcome());
+        }
     }
 }

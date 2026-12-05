@@ -38,6 +38,11 @@ public class IdempotencyService {
         return previous == null;
     }
 
+    /** Allows a transient or rejected settlement to be retried with the same packet. */
+    public void release(String packetHash) {
+        seen.remove(packetHash);
+    }
+
     public int cacheSize() {
         return seen.size();
     }

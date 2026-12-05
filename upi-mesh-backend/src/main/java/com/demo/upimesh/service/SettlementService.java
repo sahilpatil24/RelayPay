@@ -11,6 +11,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 
 /**
  * The actual money movement. @Transactional means the debit, the credit,
@@ -38,6 +39,14 @@ public class SettlementService {
         BigDecimal amount = instruction.getAmount();
         if (amount == null || amount.compareTo(BigDecimal.ZERO) <= 0) {
             throw new SettlementException("Invalid amount: " + amount);
+        }
+        try {
+            amount = amount.setScale(2, RoundingMode.UNNECESSARY);
+        } catch (ArithmeticException e) {
+            throw new SettlementException("Amount must use no more than two decimal places.");
+        }
+        if (sender.getUpiId().equals(receiver.getUpiId())) {
+            throw new SettlementException("Sender and receiver must be different accounts.");
         }
         if (sender.getBalance().compareTo(amount) < 0) {
             throw new SettlementException("Insufficient balance for " + sender.getUpiId());
