@@ -69,7 +69,7 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
                 child: Row(
                   children: [
                     CircleAvatar(
-                      backgroundColor: AppColors.primary.withOpacity(0.12),
+                      backgroundColor: AppColors.primary.withValues(alpha: 0.12),
                       child: Text(
                         widget.receiver.name.isNotEmpty ? widget.receiver.name[0].toUpperCase() : '?',
                         style: const TextStyle(color: AppColors.primary, fontWeight: FontWeight.w700),
@@ -96,8 +96,15 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
               decoration: const InputDecoration(labelText: 'Amount (₹)', prefixIcon: Icon(Icons.currency_rupee_rounded)),
               validator: (v) {
                 if (v == null || v.trim().isEmpty) return 'Enter an amount';
-                final parsed = double.tryParse(v);
-                if (parsed == null || parsed <= 0) return 'Enter a valid amount';
+                final amountText = v.trim();
+                final parsed = double.tryParse(amountText);
+                if (parsed == null || !parsed.isFinite || parsed <= 0) {
+                  return 'Enter a valid amount';
+                }
+                final decimalIndex = amountText.indexOf('.');
+                if (decimalIndex >= 0 && amountText.length - decimalIndex - 1 > 2) {
+                  return 'Use no more than two decimal places';
+                }
                 return null;
               },
             ),
