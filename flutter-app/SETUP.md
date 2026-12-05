@@ -1,108 +1,74 @@
+# Development setup
 
-# Setup
+This folder contains the Flutter client. The Spring Boot backend lives in
+`../upi-mesh-backend`.
 
-This zip contains only the `lib/` Dart source + `pubspec.yaml` — no `android/`,
-`ios/`, or other platform folders, because this environment doesn't have the
-Flutter SDK installed to generate them. Three steps to get it running:
+## Requirements
 
-## 1. Scaffold the platform folders
+- Flutter stable with Dart 3.3 or newer
+- JDK 21
+- Maven 3.9 or newer
+
+## Start the backend
+
+From the repository root:
 
 ```bash
-cd upi_mesh_app
-flutter create . --project-name upi_mesh_app --org com.yourorg
+cd upi-mesh-backend
+mvn spring-boot:run
+```
+
+The API listens on port `8081`. The demo database is in memory and seeds
+`alice@demo`, `bob@demo`, `carol@demo`, `dave@demo`, and `eve@demo` with the
+password `demo1234` on each startup.
+
+## Run the client
+
+In another terminal:
+
+```bash
+cd flutter-app
 flutter pub get
+flutter analyze
+flutter test
+flutter run
 ```
 
-This generates `android/`, `ios/`, etc. around the existing `lib/` — it won't
-touch your Dart files.
-
-## 2. Add BLE permissions
-
-### Android — `android/app/src/main/AndroidManifest.xml`
-
-Add inside `<manifest>`, above `<application>`:
-
-```xml
-<!-- Android 12+ (API 31+) -->
-<uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" tools:targetApi="s" />
-<uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
-<uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
-
-<!-- Pre-Android 12 -->
-<uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
-<uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
-<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30" />
-
-<uses-permission android:name="android.permission.INTERNET" />
-
-<uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
-```
-
-Add `xmlns:tools="http://schemas.android.com/tools"` to the `<manifest>` tag if
-it isn't already there (needed for `tools:targetApi`).
-
-`android/app/build.gradle` — set `minSdkVersion 21` or higher (BLE central
-requires this floor regardless of Flutter's own default).
-
-### iOS — `ios/Runner/Info.plist`
-
-Add inside the root `<dict>`:
-
-```xml
-<key>NSBluetoothAlwaysUsageDescription</key>
-<string>This app uses Bluetooth to transfer encrypted payment packets between nearby phones when there's no internet connection.</string>
-<key>NSBluetoothPeripheralUsageDescription</key>
-<string>This app uses Bluetooth to receive encrypted payment packets from nearby phones.</string>
-<key>UIBackgroundModes</key>
-<array>
-  <string>bluetooth-central</string>
-  <string>bluetooth-peripheral</string>
-</array>
-```
-
-## 3. Point the app at your backend
-
-The default base URL is `http://10.0.2.2:8080` (Android emulator → host
-loopback). Override it at build/run time:
+The Android emulator default is `http://10.0.2.2:8081`. For a physical phone,
+set the backend to the development computer's LAN address:
 
 ```bash
-flutter run --dart-define=API_BASE_URL=http://192.168.1.50:8080
+flutter run --dart-define=API_BASE_URL=http://192.168.1.50:8081
 ```
 
-Use your machine's LAN IP (not `localhost`) when testing on a **real** phone,
-since `10.0.2.2` only resolves inside the Android emulator.
+Replace the example address with the computer's actual LAN IP. The phone and
+computer must be on the same network. The Android manifest permits cleartext
+HTTP for this local demo; use HTTPS and a production key-management setup
+before exposing the service beyond a trusted development network.
 
----
+## Verify client/backend encryption compatibility
 
-## Known gaps — read before you rely on this
+With the backend running and its seeded accounts available, run:
 
-1. **Receiver (peripheral) BLE role is not implemented.** `BleTransportImpl.startReceiving()`
-   throws `UnimplementedError` with a sketch of what it needs. `flutter_reactive_ble`
-   only does the Central role (scan/connect/write); receiving requires a
-   peripheral-capable plugin (`flutter_ble_peripheral` is pinned in pubspec.yaml
-   as a starting point) whose exact API I couldn't verify without a live SDK.
-   The Central/sender path (`sendPacket`, `scanForPeers`, `connectionStateFor`)
-   is implemented against `flutter_reactive_ble` 5.3.1's real API.
+```bash
+cd flutter-app
+dart run tool/crypto_interop_smoke.dart
+```
 
-2. **OAEP hash algorithm assumption.** `HybridCryptoService` (Dart) uses
-   SHA-256 for RSA-OAEP. If your Java `HybridCryptoService`'s `Cipher.getInstance(...)`
-   string differs (e.g. plain `"RSA/ECB/OAEPPadding"`, which is SHA-1 by JDK
-   default), decryption will fail server-side with a padding exception —
-   change `_oaepDigest`-related calls in `hybrid_crypto_service.dart` to match.
-   This is the single highest-value thing to verify first: run one end-to-end
-   encrypt (Dart) → decrypt (Java) test before building anything else on top.
+An optional first argument overrides the backend URL. The check fetches the
+backend's RSA public key, encrypts a one-paisa payment in Dart, and submits it
+to `/api/bridge/ingest`; it succeeds only when Spring Boot decrypts and settles
+the packet. This adds one demo transaction to the in-memory database.
 
-3. **`/api/auth/register`, `/api/auth/login`, `/api/users`, `/api/users/{upiId}`**
-   don't exist on the backend yet — see the contract I gave you in chat. The
-   app is built against that contract exactly (field names, response shapes).
+## BLE notes
 
-4. **No codegen.** Hive models are stored as plain JSON strings in
-   `Box<dynamic>` (no `hive_generator`), and Riverpod providers are hand-written
-   (no `riverpod_generator`). This was a deliberate choice so the project
-   builds with a plain `flutter pub get` — no `build_runner` step required. If
-   you later want typed Hive adapters, that's a mechanical refactor.
+The client uses `universal_ble` for both sender (central) and receiver
+(peripheral) roles. A transfer requires a negotiated BLE MTU of at least 188
+bytes for the current 180-byte chunk payload and frame header. The sender now
+reports an actionable error if the connected device cannot negotiate that
+size. The protocol tests validate frame sizing; real-device BLE behavior still
+needs physical Android/iOS devices to verify.
 
-5. **Not compiled or run.** I don't have a Flutter/Dart SDK in this sandbox,
-   so nothing here has been through `flutter analyze` or `flutter run`. I
-   reviewed every file for obvious type/import errors, but budget a first pass
-   of `flutter analyze` + fixing typos before treating this as working code.
+The project is a development proof of concept. The backend README lists known
+security limitations, including the absence of sender signatures and enforced
+bridge authentication.

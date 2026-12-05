@@ -1,4 +1,3 @@
-================================================================================
 PROJECT CONTEXT & DEEP CODE INSPECTION — OFFLINE UPI MESH NETWORK
 ================================================================================
 Generated: 2026-11-10
@@ -475,4 +474,31 @@ Password for all: demo1234
   in the installed package or ask directly.
 - Objective: Portfolio & interview excellence for technical interviews (Barclays / Big 4).
 ================================================================================
+
+10. CURRENT IMPLEMENTATION STATUS (2026-12-05)
+================================================================================
+This section supersedes the earlier point-in-time statements above where they
+conflict with the repository's current code. The detailed bug notes remain as
+historical context for why the fixes were made.
+
+- The Flutter client and Spring Boot backend are organized under `flutter-app/`
+  and `upi-mesh-backend/` respectively.
+- Both BLE central and peripheral roles use `universal_ble`. The sender requests
+  an MTU of 517 and now rejects a negotiated MTU below 188 bytes before writing
+  the current 185-byte maximum chunk frame.
+- The Android client permits cleartext HTTP for the local development backend,
+  which listens on port 8081 by default.
+- Pending packets are checked for upload when the app starts online.
+- Flutter hybrid encryption uses RSA-OAEP SHA-256 with MGF1 SHA-256, followed by
+  AES-256-GCM. The Dart-to-Spring Boot API round trip was exercised successfully
+  against `/api/bridge/ingest` using a fresh encrypted demo payment.
+- Backend validation rejects transfers with less than cent precision and
+  transfers where sender and receiver are the same account. Failed settlements
+  release their in-memory idempotency claim so the exact packet can be retried.
+- `mvn test` passes five backend tests. `flutter analyze` reports no issues, and
+  `flutter test` passes the widget and BLE framing tests.
+
+Known scope limits remain: the backend does not authenticate bridge uploads or
+verify sender signatures, uses an in-memory idempotency cache, and stores demo
+accounts in an in-memory H2 database. This is not production banking security.
 
