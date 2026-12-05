@@ -27,7 +27,7 @@ class HomeShell extends ConsumerWidget {
         selectedIndex: index,
         onDestinationSelected: (i) => ref.read(selectedTabIndexProvider.notifier).state = i,
         backgroundColor: AppColors.surfaceElevated,
-        indicatorColor: AppColors.primary.withOpacity(0.12),
+        indicatorColor: AppColors.primary.withValues(alpha: 0.12),
         destinations: const [
           NavigationDestination(icon: Icon(Icons.dashboard_outlined), selectedIcon: Icon(Icons.dashboard), label: 'Dashboard'),
           NavigationDestination(icon: Icon(Icons.people_outline), selectedIcon: Icon(Icons.people), label: 'Users'),

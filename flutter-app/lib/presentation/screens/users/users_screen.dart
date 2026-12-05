@@ -84,7 +84,7 @@ class _UsersScreenState extends ConsumerState<UsersScreen> {
           final user = users[index];
           return ListTile(
             leading: CircleAvatar(
-              backgroundColor: AppColors.primary.withOpacity(0.12),
+              backgroundColor: AppColors.primary.withValues(alpha: 0.12),
               child: Text(
                 user.name.isNotEmpty ? user.name[0].toUpperCase() : '?',
                 style: const TextStyle(color: AppColors.primary, fontWeight: FontWeight.w700),

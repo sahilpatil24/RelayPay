@@ -68,7 +68,7 @@ class _AccountScreenState extends ConsumerState<AccountScreen> {
             Container(
               width: 56,
               height: 56,
-              decoration: BoxDecoration(color: AppColors.primary.withOpacity(0.12), shape: BoxShape.circle),
+              decoration: BoxDecoration(color: AppColors.primary.withValues(alpha: 0.12), shape: BoxShape.circle),
               child: const Icon(Icons.lock_outline_rounded, color: AppColors.primary, size: 26),
             ),
             const SizedBox(height: 20),
@@ -168,7 +168,7 @@ class _TransactionTile extends StatelessWidget {
       child: ListTile(
         leading: Container(
           padding: const EdgeInsets.all(8),
-          decoration: BoxDecoration(color: color.withOpacity(0.12), borderRadius: BorderRadius.circular(10)),
+          decoration: BoxDecoration(color: color.withValues(alpha: 0.12), borderRadius: BorderRadius.circular(10)),
           child: Icon(
             isSent ? Icons.arrow_upward_rounded : Icons.arrow_downward_rounded,
             color: color,
