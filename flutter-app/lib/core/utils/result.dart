@@ -39,6 +39,7 @@ enum FailureType {
   deviceDisconnected,
   connectionTimeout,
   packetCorrupted,
+  unsupportedMtu,
   duplicatePacket,
   uploadFailed,
   invalidCredentials,

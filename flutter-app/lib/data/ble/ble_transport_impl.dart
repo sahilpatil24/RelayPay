@@ -126,12 +126,26 @@ class BleTransportImpl implements BleTransport {
     }
 
     try {
-      // Negotiate maximum MTU (517 is Android's upper limit) so 185-byte frames are not truncated
+      // Negotiate enough MTU for the protocol's largest 185-byte chunk frame.
+      // ATT reserves three bytes, so the connection MTU must be at least 188.
+      late final int negotiatedMtu;
       try {
-        await device.requestMtu(517);
+        negotiatedMtu = await device.requestMtu(517);
         await Future.delayed(const Duration(milliseconds: 200));
-      } catch (_) {
-        // Best-effort fallback on platforms where MTU negotiation is handled automatically
+      } catch (e) {
+        return Result.failure(AppFailure(
+          FailureType.unsupportedMtu,
+          'Could not negotiate a BLE MTU for this transfer: $e',
+          cause: e,
+        ));
+      }
+      if (negotiatedMtu < BleProtocolConstants.minimumTransferMtu) {
+        return Result.failure(AppFailure(
+          FailureType.unsupportedMtu,
+          'This BLE connection negotiated an MTU of $negotiatedMtu bytes; '
+          'at least ${BleProtocolConstants.minimumTransferMtu} bytes are required. '
+          'Reconnect and try another nearby device.',
+        ));
       }
 
       await device.discoverServices();
@@ -189,7 +203,11 @@ class BleTransportImpl implements BleTransport {
     } catch (e) {
       return Result.failure(AppFailure(FailureType.deviceDisconnected, 'BLE transfer failed: $e', cause: e));
     } finally {
-      await device.disconnect();
+      try {
+        await device.disconnect();
+      } catch (_) {
+        // A peer can disconnect itself while the transfer is completing.
+      }
     }
   }
 

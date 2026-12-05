@@ -34,15 +34,16 @@ class HiveBoxNames {
 class BleProtocolConstants {
   BleProtocolConstants._();
 
-  // Custom 128-bit UUIDs for this app's GATT service. Must match on both
-  // the central (flutter_reactive_ble) and peripheral (flutter_ble_peripheral) sides.
+  // Custom 128-bit UUIDs shared by the central and peripheral BLE roles.
   static const String serviceUuid = '6f1e0001-b5de-4c3c-8a9a-2e6f7a1c9d10';
   static const String transferCharacteristicUuid = '6f1e0002-b5de-4c3c-8a9a-2e6f7a1c9d10';
   static const String ackCharacteristicUuid = '6f1e0003-b5de-4c3c-8a9a-2e6f7a1c9d10';
 
-  /// Conservative chunk size — well under the minimum negotiated MTU (23 bytes
-  /// ATT overhead reserved), safe even if MTU negotiation fails on older devices.
+  /// Chunk size used when an MTU of at least [minimumTransferMtu] is negotiated.
   static const int chunkPayloadSize = 180;
+  static const int chunkFrameHeaderSize = 5; // type byte + 4-byte chunk index
+  static const int attWriteOverhead = 3;
+  static const int minimumTransferMtu = chunkPayloadSize + chunkFrameHeaderSize + attWriteOverhead;
 
   static const Duration connectionTimeout = Duration(seconds: 15);
   static const Duration transferTimeout = Duration(seconds: 30);

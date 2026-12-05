@@ -61,7 +61,7 @@ class BleFrame {
     final checksum = HybridCryptoService.sha256Of(payloadBytes);
     final checksumHex = checksum.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
 
-    final chunkSize = BleProtocolConstants.chunkPayloadSize;
+    const chunkSize = BleProtocolConstants.chunkPayloadSize;
     final chunks = <Uint8List>[];
     for (var offset = 0; offset < payloadBytes.length; offset += chunkSize) {
       final end = (offset + chunkSize < payloadBytes.length) ? offset + chunkSize : payloadBytes.length;
