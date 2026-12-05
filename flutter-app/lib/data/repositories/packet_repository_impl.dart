@@ -114,7 +114,7 @@ class PacketRepositoryImpl implements PacketRepository {
   Future<Result<MeshPacket>> storeReceivedPacket(MeshPacket packet) async {
     if (_local.exists(packet.packetId)) {
       return Result.failure(
-        AppFailure(FailureType.duplicatePacket, 'This packet was already received on this device.'),
+        const AppFailure(FailureType.duplicatePacket, 'This packet was already received on this device.'),
       );
     }
     final received = packet.copyWith(status: PacketStatus.received);
@@ -133,7 +133,7 @@ class PacketRepositoryImpl implements PacketRepository {
   Future<Result<MeshPacket>> updateStatus(String packetId, PacketStatus status, {String? error}) async {
     final existing = _local.getById(packetId);
     if (existing == null) {
-      return Result.failure(AppFailure(FailureType.notFound, 'Packet not found locally.'));
+      return Result.failure(const AppFailure(FailureType.notFound, 'Packet not found locally.'));
     }
     final updated = existing.copyWith(status: status, lastError: error);
     await _local.save(updated);
