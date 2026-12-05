@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:asn1lib/asn1lib.dart';
 import 'package:cryptography/cryptography.dart' as cg;
@@ -19,7 +20,8 @@ class HybridCryptoService {
 
   static pc.SecureRandom _buildSecureRandom() {
     final secureRandom = pc.FortunaRandom();
-    final seedSource = List<int>.generate(32, (_) => DateTime.now().microsecondsSinceEpoch % 256);
+    final random = math.Random.secure();
+    final seedSource = List<int>.generate(32, (_) => random.nextInt(256));
     secureRandom.seed(pc.KeyParameter(Uint8List.fromList(seedSource)));
     return secureRandom;
   }
