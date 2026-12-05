@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/theme/app_theme.dart';
-import '../../../domain/entities/app_user.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/users_provider.dart';
 import '../payment/payment_screen.dart';

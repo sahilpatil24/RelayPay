@@ -1,5 +1,4 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import '../../core/utils/result.dart';
 import '../../domain/entities/app_user.dart';
 import 'core_providers.dart';
 

@@ -1,8 +1,6 @@
 import '../../core/utils/result.dart';
 import '../entities/mesh_packet.dart';
 import '../../core/constants/app_constants.dart';
-import '../../core/utils/result.dart';
-import '../entities/mesh_packet.dart';
 
 enum BleAdapterState { unknown, off, turningOn, on, turningOff, unauthorized, unsupported }
 
