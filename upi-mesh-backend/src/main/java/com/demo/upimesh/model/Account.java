@@ -2,14 +2,11 @@ package com.demo.upimesh.model;
 
 import jakarta.persistence.*;
 import java.math.BigDecimal;
+import java.time.Instant;
 
 /**
  * One row per registered user — doubles as both the login/profile record
- * AND the bank account, since the Flutter app treats upiId as a single
- * identifier for both. @Version gives optimistic locking on the balance
- * (see SettlementService) so concurrent debits/credits on the same account
- * retry instead of corrupting each other, without holding a DB row lock for
- * the whole transaction.
+ * AND the bank account (with an online balance and an offline-locked wallet).
  */
 @Entity
 @Table(name = "accounts")
@@ -38,6 +35,11 @@ public class Account {
     @Column(nullable = false, precision = 19, scale = 2)
     private BigDecimal balance = BigDecimal.ZERO;
 
+    @Column(nullable = false, precision = 19, scale = 2)
+    private BigDecimal offlineLockedBalance = BigDecimal.ZERO;
+
+    private Instant offlineLockExpiresAt;
+
     @Version
     private Long version;
 
@@ -52,6 +54,7 @@ public class Account {
         this.mobile = mobile;
         this.passwordHash = passwordHash;
         this.balance = balance;
+        this.offlineLockedBalance = BigDecimal.ZERO;
     }
 
     public Long getId() { return id; }
@@ -61,7 +64,15 @@ public class Account {
     public String getMobile() { return mobile; }
     public String getPasswordHash() { return passwordHash; }
     public BigDecimal getBalance() { return balance; }
+    public BigDecimal getOfflineLockedBalance() { return offlineLockedBalance; }
+    public Instant getOfflineLockExpiresAt() { return offlineLockExpiresAt; }
     public Long getVersion() { return version; }
 
     public void setBalance(BigDecimal balance) { this.balance = balance; }
+    public void setOfflineLockedBalance(BigDecimal offlineLockedBalance) {
+        this.offlineLockedBalance = offlineLockedBalance;
+    }
+    public void setOfflineLockExpiresAt(Instant offlineLockExpiresAt) {
+        this.offlineLockExpiresAt = offlineLockExpiresAt;
+    }
 }

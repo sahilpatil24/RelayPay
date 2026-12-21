@@ -4,13 +4,7 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import java.math.BigDecimal;
 
 /**
- * The DECRYPTED payload inside a MeshPacket's ciphertext — matches the
- * Flutter client's PaymentInstruction.toJson() field-for-field: sender,
- * receiver, amount, nonce, signedAt, and optional remarks.
- *
- * @JsonIgnoreProperties(ignoreUnknown = true) is deliberate insurance: if the
- * client ever adds a field this class doesn't know about yet, decryption
- * shouldn't fail over it.
+ * Decrypted payload inside MeshPacket.ciphertext.
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
 public class PaymentInstruction {
@@ -19,11 +13,10 @@ public class PaymentInstruction {
     private BigDecimal amount;
     private String nonce;
     private long signedAt;
+    private FundingSource fundingSource;
     private String remarks;
 
-    public PaymentInstruction() {
-        // Jackson
-    }
+    public PaymentInstruction() {}
 
     public String getSender() { return sender; }
     public void setSender(String sender) { this.sender = sender; }
@@ -39,6 +32,9 @@ public class PaymentInstruction {
 
     public long getSignedAt() { return signedAt; }
     public void setSignedAt(long signedAt) { this.signedAt = signedAt; }
+
+    public FundingSource getFundingSource() { return fundingSource; }
+    public void setFundingSource(FundingSource fundingSource) { this.fundingSource = fundingSource; }
 
     public String getRemarks() { return remarks; }
     public void setRemarks(String remarks) { this.remarks = remarks; }
