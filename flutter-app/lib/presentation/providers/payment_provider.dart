@@ -1,189 +1,191 @@
 import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../core/constants/app_constants.dart';
 import '../../domain/entities/mesh_packet.dart';
-import '../../domain/repositories/ble_transport.dart';
 import 'core_providers.dart';
-import 'dashboard_provider.dart';
+import 'offline_wallet_provider.dart';
 
-enum PaymentStep {
+enum DeliveryStage {
   idle,
-  checkingPermissions,
   creatingPacket,
-  uploadingDirectly, // sender is online — skip the mesh entirely
-  scanning,
-  connecting,
-  sending,
-  success,
+  internetUploading,
+  smsSending,
+  smsSentBleActive,
+  bleRelaying,
+  settled,
+  rejected,
   error,
 }
 
 class PaymentState {
-  final PaymentStep step;
+  final DeliveryStage stage;
   final String? errorMessage;
   final MeshPacket? packet;
-  final List<DiscoveredPeer> discoveredPeers;
+  final bool smsSent;
+  final int blePeersRelayed;
 
   const PaymentState({
-    this.step = PaymentStep.idle,
+    this.stage = DeliveryStage.idle,
     this.errorMessage,
     this.packet,
-    this.discoveredPeers = const [],
+    this.smsSent = false,
+    this.blePeersRelayed = 0,
   });
 
   PaymentState copyWith({
-    PaymentStep? step,
+    DeliveryStage? stage,
     String? errorMessage,
     MeshPacket? packet,
-    List<DiscoveredPeer>? discoveredPeers,
+    bool? smsSent,
+    int? blePeersRelayed,
     bool clearError = false,
-  }) {
-    return PaymentState(
-      step: step ?? this.step,
-      errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
-      packet: packet ?? this.packet,
-      discoveredPeers: discoveredPeers ?? this.discoveredPeers,
-    );
-  }
+  }) =>
+      PaymentState(
+        stage: stage ?? this.stage,
+        errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
+        packet: packet ?? this.packet,
+        smsSent: smsSent ?? this.smsSent,
+        blePeersRelayed: blePeersRelayed ?? this.blePeersRelayed,
+      );
 }
 
 class PaymentController extends StateNotifier<PaymentState> {
   final Ref _ref;
-  StreamSubscription<DiscoveredPeer>? _scanSub;
+  StreamSubscription<Map<String, dynamic>>? _eventSub;
 
-  PaymentController(this._ref) : super(const PaymentState());
-
-  void _startScanning() {
-    _scanSub?.cancel();
-    final seen = <String>{};
-    _scanSub = _ref.read(bleTransportProvider).scanForPeers().listen(
-          (peer) {
-        if (seen.add(peer.deviceId)) {
-          state = state.copyWith(discoveredPeers: [...state.discoveredPeers, peer]);
-        }
-      },
-      onError: (_) {},
-    );
+  PaymentController(this._ref) : super(const PaymentState()) {
+    _eventSub = _ref.read(nativeRelayBridgeProvider).events.listen(_onNativeEvent);
   }
 
-  void stopScanning() {
-    _scanSub?.cancel();
-    _scanSub = null;
+  void _onNativeEvent(Map<String, dynamic> event) {
+    final pkt = state.packet;
+    if (pkt == null) return;
+    if (event['txId'] != pkt.txId) return;
+
+    final type = event['type'] as String?;
+    if (type == 'receipt_received') {
+      final status = event['status'] as String?;
+      state = state.copyWith(
+        stage: status == 'SETTLED' ? DeliveryStage.settled : DeliveryStage.rejected,
+        errorMessage: status == 'SETTLED' ? null : 'Rejected by bank',
+      );
+      _ref.read(offlineWalletProvider.notifier).refresh();
+    } else if (type == 'ble_relayed') {
+      state = state.copyWith(blePeersRelayed: state.blePeersRelayed + 1);
+    } else if (type == 'sms_sent_ack') {
+      state = state.copyWith(smsSent: true, stage: DeliveryStage.smsSentBleActive);
+    }
   }
 
   @override
   void dispose() {
-    _scanSub?.cancel();
+    _eventSub?.cancel();
     super.dispose();
   }
+
+  void reset() => state = const PaymentState();
 
   Future<void> startPayment({
     required String senderUpiId,
     required String receiverUpiId,
     required double amount,
+    required FundingSource fundingSource,
     String? remarks,
   }) async {
-    state = state.copyWith(step: PaymentStep.checkingPermissions, clearError: true);
+    state = const PaymentState(stage: DeliveryStage.creatingPacket);
 
-    // If the sender is already online, there's no reason to relay through
-    // the mesh at all — go straight to the backend, same as any normal
-    // UPI app. The mesh is a fallback for when this ISN'T possible, not
-    // the default path.
-    final isOnline = await _ref.read(connectivityServiceProvider).isOnline;
+    int? lockExpiresAt;
+    if (fundingSource == FundingSource.offlineWallet) {
+      final available = _ref.read(availableOfflineSpendProvider);
+      if (amount > available + 0.0001) {
+        state = state.copyWith(
+          stage: DeliveryStage.error,
+          errorMessage: 'Insufficient Offline Wallet balance (available: ₹${available.toStringAsFixed(2)}).',
+        );
+        return;
+      }
+      lockExpiresAt = _ref.read(offlineWalletProvider).valueOrNull?.offlineLockExpiresAt;
+    }
 
-    state = state.copyWith(step: PaymentStep.creatingPacket);
-    final createResult = await _ref.read(packetRepositoryProvider).createEncryptedPacket(
+    final repo = _ref.read(packetRepositoryImplProvider);
+    final createRes = await repo.createSignedPacket(
       senderUpiId: senderUpiId,
       receiverUpiId: receiverUpiId,
       amount: amount,
+      fundingSource: fundingSource,
+      offlineLockExpiresAt: lockExpiresAt,
       remarks: remarks,
     );
 
-    final packet = createResult.when(
+    final packet = createRes.when(
       success: (p) => p,
       failure: (f) {
-        state = state.copyWith(step: PaymentStep.error, errorMessage: f.message);
+        state = state.copyWith(stage: DeliveryStage.error, errorMessage: f.message);
         return null;
       },
     );
     if (packet == null) return;
 
+    state = state.copyWith(packet: packet);
+
+    // 1. Internet delivery
+    final isOnline = await _ref.read(connectivityServiceProvider).isOnline;
     if (isOnline) {
-      state = state.copyWith(step: PaymentStep.uploadingDirectly, packet: packet);
-      final uploadResult = await _ref.read(packetRepositoryProvider).uploadPacket(packet);
-      uploadResult.when(
-        success: (result) {
-          if (result.isInvalid) {
-            state = state.copyWith(
-              step: PaymentStep.error,
-              errorMessage: result.reason ?? 'The bank rejected this payment.',
-            );
+      state = state.copyWith(stage: DeliveryStage.internetUploading);
+      final uploadRes = await repo.uploadPacket(packet, route: DeliveryRoute.internet);
+      final handled = uploadRes.when(
+        success: (res) {
+          if (res.isSettled) {
+            state = state.copyWith(stage: DeliveryStage.settled);
           } else {
-            state = state.copyWith(step: PaymentStep.success);
+            state = state.copyWith(
+              stage: DeliveryStage.rejected,
+              errorMessage: res.reason ?? 'Rejected by bank',
+            );
           }
+          _ref.read(offlineWalletProvider.notifier).refresh();
+          return true;
         },
-        failure: (f) {
-          // Direct upload failed (e.g. connectivity dropped mid-flight) —
-          // fall back to the mesh rather than losing the payment entirely.
-          state = state.copyWith(step: PaymentStep.scanning, discoveredPeers: []);
-          _startScanning();
-        },
+        failure: (_) => false,
       );
-      return;
+      if (handled) return;
     }
 
-    // Offline — fall back to the Bluetooth mesh.
-    final transport = _ref.read(bleTransportProvider);
-    if (!await transport.hasRequiredPermissions()) {
-      final granted = await transport.requestRequiredPermissions();
-      if (!granted) {
-        state = state.copyWith(
-          step: PaymentStep.error,
-          errorMessage: 'Bluetooth permissions were denied. Enable them in Settings to send a payment.',
-        );
-        return;
-      }
-    }
-
-    state = state.copyWith(step: PaymentStep.scanning, packet: packet, discoveredPeers: []);
-    _startScanning();
-  }
-
-  Future<void> sendToPeer(DiscoveredPeer peer) async {
-    final packet = state.packet;
-    if (packet == null) return;
-
-    stopScanning();
-    state = state.copyWith(step: PaymentStep.connecting);
-    final transport = _ref.read(bleTransportProvider);
-
-    final connected = await transport.connectionStateFor(peer.deviceId).firstWhere(
-          (s) => s == BlePeerConnectionState.connected || s == BlePeerConnectionState.failed,
-      orElse: () => BlePeerConnectionState.failed,
-    );
-
-    if (connected != BlePeerConnectionState.connected) {
+    // ONLINE_BALANCE packets go by internet only
+    if (fundingSource == FundingSource.onlineBalance) {
       state = state.copyWith(
-        step: PaymentStep.error,
-        errorMessage: 'Could not connect to ${peer.name ?? peer.deviceId}. The device may be out of range or turned off Bluetooth.',
+        stage: DeliveryStage.error,
+        errorMessage: 'Online Balance payments require internet. Switch to Offline Wallet for SMS/BLE fallback.',
       );
       return;
     }
 
-    _ref.read(connectedDeviceIdProvider.notifier).state = peer.deviceId;
-    state = state.copyWith(step: PaymentStep.sending);
+    // 2. Cellular SMS fallback (same immutable packet)
+    final native = _ref.read(nativeRelayBridgeProvider);
+    final cfg = await native.getConfig();
+    final gatewayPhone = (cfg['gatewayPhone'] as String?) ?? '';
+    final cellular = await native.isCellularAvailable();
 
-    final sendResult = await transport.sendPacket(deviceId: peer.deviceId, packet: packet);
-    sendResult.when(
-      success: (_) => state = state.copyWith(step: PaymentStep.success),
-      failure: (f) => state = state.copyWith(step: PaymentStep.error, errorMessage: f.message),
-    );
-  }
+    if (cellular && gatewayPhone.isNotEmpty) {
+      state = state.copyWith(stage: DeliveryStage.smsSending);
+      final smsRes = await repo.sendViaSms(packet, gatewayPhone);
+      smsRes.when(
+        success: (_) {
+          state = state.copyWith(stage: DeliveryStage.smsSentBleActive, smsSent: true);
+        },
+        failure: (_) {},
+      );
+    }
 
-  void reset() {
-    stopScanning();
-    state = const PaymentState();
+    // 3. Always start/keep BLE relay active until receipt arrives
+    if (state.stage != DeliveryStage.smsSentBleActive) {
+      state = state.copyWith(stage: DeliveryStage.bleRelaying);
+    }
+    await native.startForegroundService();
+    await native.triggerUploadAndRelay();
   }
 }
 
-final paymentControllerProvider =
-StateNotifierProvider.autoDispose<PaymentController, PaymentState>((ref) => PaymentController(ref));
+final paymentControllerProvider = StateNotifierProvider<PaymentController, PaymentState>(
+  (ref) => PaymentController(ref),
+);

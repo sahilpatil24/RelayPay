@@ -33,7 +33,7 @@ class AuthController extends StateNotifier<AuthState> {
     state = state.copyWith(session: session, restoring: false);
     if (session != null) {
       // Best-effort priming — doesn't block UI, doesn't surface errors.
-      _ref.read(packetRepositoryImplProvider).primePublicKeyCache();
+      _ref.read(packetRepositoryImplProvider).primePublicKeyAndCert();
     }
   }
 
@@ -70,7 +70,7 @@ class AuthController extends StateNotifier<AuthState> {
     return result.when(
       success: (session) {
         state = state.copyWith(session: session, isLoading: false, clearError: true);
-        _ref.read(packetRepositoryImplProvider).primePublicKeyCache();
+        _ref.read(packetRepositoryImplProvider).primePublicKeyAndCert();
         return true;
       },
       failure: (f) {

@@ -1,6 +1,7 @@
 import '../../core/network/dio_client.dart';
 import '../../core/utils/result.dart';
 import '../../domain/entities/ledger_transaction.dart';
+import '../../domain/entities/mesh_packet.dart';
 import '../../domain/repositories/auth_repository.dart';
 import '../../domain/repositories/ledger_repository.dart';
 import '../datasources/remote/ledger_remote_datasource.dart';
@@ -14,12 +15,6 @@ class LedgerRepositoryImpl implements LedgerRepository {
 
   @override
   Future<Result<void>> verifyPassword(String upiId, String password) async {
-    // Deliberately reuses the real login endpoint rather than storing or
-    // comparing the password locally — the backend is the only place that
-    // actually knows the password hash, so it's the only place that can
-    // correctly verify it. This does silently issue (and store) a new
-    // session token as a side effect, which is harmless: it's the same
-    // already-logged-in user re-proving their password, not a new login.
     final result = await _authRepository.login(upiId: upiId, password: password);
     return result.when(
       success: (_) => Result.success(null),
@@ -47,14 +42,37 @@ class LedgerRepositoryImpl implements LedgerRepository {
   @override
   Future<Result<List<LedgerTransaction>>> fetchTransactionsFor(String upiId) async {
     try {
-      final all = await _remote.fetchTransactions();
-      final mine = all
-          .cast<Map<String, dynamic>>()
-          .map(LedgerTransaction.fromJson)
-          .where((t) => t.senderUpiId == upiId || t.receiverUpiId == upiId)
-          .toList()
+      final synced = await _remote.syncTransactions();
+      final list = synced.map(LedgerTransaction.fromSyncJson).toList()
         ..sort((a, b) => b.settledAt.compareTo(a.settledAt));
-      return Result.success(mine);
+      return Result.success(list);
+    } catch (e) {
+      return Result.failure(await _dioClient.mapError(e));
+    }
+  }
+
+  @override
+  Future<Result<OfflineWalletStatus>> fetchOfflineWalletStatus() async {
+    try {
+      return Result.success(await _remote.fetchOfflineWalletStatus());
+    } catch (e) {
+      return Result.failure(await _dioClient.mapError(e));
+    }
+  }
+
+  @override
+  Future<Result<OfflineWalletStatus>> lockOfflineWallet(double amount, {int? ttlSeconds}) async {
+    try {
+      return Result.success(await _remote.lockOfflineWallet(amount, ttlSeconds: ttlSeconds));
+    } catch (e) {
+      return Result.failure(await _dioClient.mapError(e));
+    }
+  }
+
+  @override
+  Future<Result<OfflineWalletStatus>> releaseOfflineWallet() async {
+    try {
+      return Result.success(await _remote.releaseOfflineWallet());
     } catch (e) {
       return Result.failure(await _dioClient.mapError(e));
     }
