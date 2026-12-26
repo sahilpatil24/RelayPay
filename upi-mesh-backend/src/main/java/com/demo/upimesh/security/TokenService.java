@@ -1,5 +1,6 @@
 package com.demo.upimesh.security;
 
+import com.demo.upimesh.exception.InvalidCredentialsException;
 import org.springframework.stereotype.Service;
 
 import java.security.SecureRandom;
@@ -33,5 +34,13 @@ public class TokenService {
 
     public Optional<String> resolve(String token) {
         return Optional.ofNullable(tokenToUpiId.get(token));
+    }
+
+    public String requireUpiId(String authorizationHeader) {
+        if (authorizationHeader == null || !authorizationHeader.startsWith("Bearer ")) {
+            throw new InvalidCredentialsException("Missing or invalid Authorization header.");
+        }
+        String token = authorizationHeader.substring(7).trim();
+        return resolve(token).orElseThrow(() -> new InvalidCredentialsException("Invalid or expired token."));
     }
 }

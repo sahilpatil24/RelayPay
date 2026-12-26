@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:convert';
 import 'package:uuid/uuid.dart';
 import '../../core/constants/app_constants.dart';
 import '../../core/network/dio_client.dart';
@@ -6,181 +8,364 @@ import '../../domain/entities/mesh_packet.dart';
 import '../../domain/entities/payment_instruction.dart';
 import '../../domain/repositories/packet_repository.dart';
 import '../crypto/hybrid_crypto_service.dart';
-import '../datasources/local/packet_local_datasource.dart';
+import '../datasources/remote/auth_remote_datasource.dart';
 import '../datasources/remote/bridge_remote_datasource.dart';
 import '../local/hive_boxes.dart';
+import '../native/native_relay_bridge.dart';
+import '../sms/sms_wire_codec.dart';
 
 class PacketRepositoryImpl implements PacketRepository {
-  final PacketLocalDataSource _local;
   final BridgeRemoteDataSource _remote;
+  final AuthRemoteDataSource _authRemote;
   final HybridCryptoService _crypto;
   final DioClient _dioClient;
+  final NativeRelayBridge _native;
 
-  static const int _defaultTtl = 5;
+  final _packetsController = StreamController<List<MeshPacket>>.broadcast();
+  StreamSubscription<Map<String, dynamic>>? _nativeEventSub;
+
   static const _uuid = Uuid();
 
-  PacketRepositoryImpl(this._local, this._remote, this._crypto, this._dioClient);
-
-
-  /// Whether this device is currently ready to create payments offline —
-  /// i.e. the bank's public key is already cached locally. Doesn't trigger
-  /// a fetch; just reports current status.
-  bool get isReadyForOfflinePayments => _crypto.hasPublicKey;
-
-  String get _thisDeviceId {
-    const key = 'device_id';
-    final existing = HiveBoxes.session.get(key) as String?;
-    if (existing != null) return existing;
-    final generated = _uuid.v4();
-    HiveBoxes.session.put(key, generated);
-    return generated;
+  PacketRepositoryImpl(
+    this._remote,
+    this._authRemote,
+    this._crypto,
+    this._dioClient,
+    this._native,
+  ) {
+    _nativeEventSub = _native.events.listen((_) => _emitPackets());
   }
 
-  @override
-  Future<Result<MeshPacket>> createEncryptedPacket({
-    required String senderUpiId,
-    required String receiverUpiId,
-    required double amount,
-    String? remarks,
-  }) async {
+  void dispose() {
+    _nativeEventSub?.cancel();
+    _packetsController.close();
+  }
+
+  bool get isReadyForOfflinePayments =>
+      _crypto.hasPublicKey && getCachedKeyCert() != null;
+
+  SignedKeyCert? getCachedKeyCert() {
+    final raw = HiveBoxes.serverKeyCache.get('device_key_cert') as String?;
+    if (raw == null) return null;
     try {
-      if (!_crypto.hasPublicKey) {
-        await _ensurePublicKeyCached();
+      return SignedKeyCert.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _emitPackets() async {
+    try {
+      final list = await _native.getAllPackets();
+      if (!_packetsController.isClosed) {
+        _packetsController.add(list);
       }
-      final instruction = PaymentInstruction(
-        sender: senderUpiId,
-        receiver: receiverUpiId,
-        amount: amount,
-        nonce: _uuid.v4(),
-        signedAt: DateTime.now().millisecondsSinceEpoch,
-        remarks: remarks,
-      );
-
-      final ciphertext = await _crypto.encryptToWireFormat(instruction.toJson());
-
-      final packet = MeshPacket(
-        packetId: _uuid.v4(),
-        ttl: _defaultTtl,
-        createdAt: DateTime.now().millisecondsSinceEpoch,
-        ciphertext: ciphertext,
-        status: PacketStatus.pending,
-        localCreatedAt: DateTime.now().millisecondsSinceEpoch,
-      );
-
-      await _local.save(packet);
-      return Result.success(packet);
-    } on StateError catch (e) {
-      return Result.failure(AppFailure(FailureType.noInternet,
-          'Payment can\'t be prepared: no cached bank key yet and no internet to fetch one. $e'));
-    } catch (e) {
-      return Result.failure(AppFailure(FailureType.unknown, 'Failed to create payment packet: $e', cause: e));
-    }
+    } catch (_) {}
   }
 
-  Future<void> _ensurePublicKeyCached() async {
-    final cached = HiveBoxes.serverKeyCache.get('server_public_key') as String?;
-    if (cached != null) {
-      _crypto.loadPublicKeyFromBase64(cached);
-      return;
-    }
-    final fetched = await _remote.fetchServerPublicKey();
-    await HiveBoxes.serverKeyCache.put('server_public_key', fetched);
-    _crypto.loadPublicKeyFromBase64(fetched);
-  }
-
-//   Future<void> primePublicKeyCache() async {
-//     try {
-//       await _ensurePublicKeyCached();
-//     } catch (_) {}
-//   }
-
-  /// Returns true if the server's public key is cached and ready for
-  /// offline packet creation — whether it was already cached or was just
-  /// fetched successfully. Returns false (instead of silently swallowing
-  /// the error, as this used to) if fetching failed, so callers — like the
-  /// Dashboard's "Prepare for offline use" card — can actually show the
-  /// user whether this device is ready to create payments offline.
-  Future<bool> primePublicKeyCache() async {
-    if (_crypto.hasPublicKey) return true;
+  Future<bool> primePublicKeyAndCert() async {
     try {
-      await _ensurePublicKeyCached();
-      return true;
+      await _ensurePublicKeyPinned();
+      await ensureDeviceKeyRegistered();
+      return isReadyForOfflinePayments;
     } catch (_) {
       return false;
     }
   }
 
-  @override
-  Future<Result<MeshPacket>> storeReceivedPacket(MeshPacket packet) async {
-    if (_local.exists(packet.packetId)) {
-      return Result.failure(
-        const AppFailure(FailureType.duplicatePacket, 'This packet was already received on this device.'),
+  Future<void> _ensurePublicKeyPinned() async {
+    final cachedB64 = HiveBoxes.serverKeyCache.get('server_public_key') as String?;
+    final pinnedSha = (HiveBoxes.serverKeyCache.get('pinned_server_key_sha256') as String?) ??
+        ApiConstants.pinnedServerKeySha256;
+
+    if (cachedB64 != null) {
+      _crypto.loadPublicKeyFromBase64(cachedB64, expectedSha256: pinnedSha.isEmpty ? null : pinnedSha);
+      await _native.setConfig(
+        pinnedRsaBase64: cachedB64,
+        pinnedRsaSha256: _crypto.cachedPublicKeySha256,
+      );
+      return;
+    }
+
+    final fetched = await _remote.fetchServerPublicKey();
+    final actualSha = HybridCryptoService.computeSpkiSha256(fetched);
+    if (pinnedSha.isNotEmpty && actualSha != pinnedSha) {
+      throw const AppFailure(
+        FailureType.securityKeyMismatch,
+        'Server public key does not match the pinned fingerprint.',
       );
     }
-    final received = packet.copyWith(status: PacketStatus.received);
-    await _local.save(received);
-    return Result.success(received);
+    _crypto.loadPublicKeyFromBase64(fetched, expectedSha256: actualSha);
+    await HiveBoxes.serverKeyCache.put('server_public_key', fetched);
+    await HiveBoxes.serverKeyCache.put('pinned_server_key_sha256', actualSha);
+    await _native.setConfig(pinnedRsaBase64: fetched, pinnedRsaSha256: actualSha);
   }
 
-  @override
-  Future<List<MeshPacket>> getAllPackets() async => _local.getAll();
+  Future<void> resetPinnedServerKey() async {
+    await HiveBoxes.serverKeyCache.delete('server_public_key');
+    await HiveBoxes.serverKeyCache.delete('pinned_server_key_sha256');
+    await _native.setConfig(clearPinnedRsa: true);
+  }
 
-  @override
-  Future<List<MeshPacket>> getPendingUploadPackets() async =>
-      _local.getByStatuses([PacketStatus.pending, PacketStatus.received]);
-
-  @override
-  Future<Result<MeshPacket>> updateStatus(String packetId, PacketStatus status, {String? error}) async {
-    final existing = _local.getById(packetId);
-    if (existing == null) {
-      return Result.failure(const AppFailure(FailureType.notFound, 'Packet not found locally.'));
+  Future<SignedKeyCert> ensureDeviceKeyRegistered() async {
+    final existing = getCachedKeyCert();
+    if (existing != null && DateTime.now().millisecondsSinceEpoch < existing.expiresAt) {
+      return existing;
     }
-    final updated = existing.copyWith(status: status, lastError: error);
-    await _local.save(updated);
-    return Result.success(updated);
+    final pubB64 = await _native.getOrCreatePublicKey();
+    final cert = await _authRemote.registerDeviceKey(pubB64);
+    if (_crypto.hasPublicKey && !_crypto.verifyKeyCert(cert)) {
+      throw const AppFailure(
+        FailureType.securityKeyMismatch,
+        'Server certificate signature verification failed.',
+      );
+    }
+    await HiveBoxes.serverKeyCache.put('device_key_cert', jsonEncode(cert.toJson()));
+    return cert;
   }
 
   @override
-  Future<Result<BridgeIngestResult>> uploadPacket(MeshPacket packet) async {
-    final attempting = packet.copyWith(status: PacketStatus.uploaded, uploadAttempts: packet.uploadAttempts + 1);
-    await _local.save(attempting);
-
+  Future<Result<MeshPacket>> createSignedPacket({
+    required String senderUpiId,
+    required String receiverUpiId,
+    required double amount,
+    required FundingSource fundingSource,
+    int? offlineLockExpiresAt,
+    String? remarks,
+  }) async {
     try {
-      final result = await _remote.ingestPacket(packet, bridgeNodeId: _thisDeviceId);
+      if (!_crypto.hasPublicKey) {
+        await _ensurePublicKeyPinned();
+      }
+      final cert = await ensureDeviceKeyRegistered();
 
-      final finalStatus = result.isInvalid ? PacketStatus.failed : PacketStatus.completed;
-      // clearLastError:!result.isInvalid is the fix — on a successful
-      // outcome (including DUPLICATE_DROPPED, which counts as "already
-      // handled elsewhere"), any stale error from a previous failed
-      // attempt now actually gets wiped instead of sticking forever.
-      await _local.save(attempting.copyWith(
-        status: finalStatus,
-        lastError: result.isInvalid ? result.reason : null,
-        clearLastError: !result.isInvalid,
-      ));
+      final now = DateTime.now().millisecondsSinceEpoch;
+      var expiresAt = now + RelayDefaults.packetMaxAgeSeconds * 1000;
+      if (fundingSource == FundingSource.offlineWallet) {
+        if (offlineLockExpiresAt == null || offlineLockExpiresAt <= now) {
+          return Result.failure(const AppFailure(
+            FailureType.insufficientOfflineBalance,
+            'Lock funds in your Offline Wallet before making an offline payment.',
+          ));
+        }
+        if (expiresAt > offlineLockExpiresAt) {
+          expiresAt = offlineLockExpiresAt;
+        }
+      }
 
+      final txId = _uuid.v4();
+      final instruction = PaymentInstruction(
+        sender: senderUpiId,
+        receiver: receiverUpiId,
+        amount: amount,
+        nonce: _uuid.v4(),
+        signedAt: now,
+        fundingSource: fundingSource,
+        remarks: remarks,
+      );
+
+      final ciphertext = await _crypto.encryptToWireFormat(instruction.toJson());
+      final packetHash = HybridCryptoService.sha256HexOfUtf8(ciphertext);
+
+      final canonical = MeshPacket.canonicalPayload(
+        version: 1,
+        txId: txId,
+        keyId: cert.keyId,
+        fundingSource: fundingSource,
+        createdAt: now,
+        expiresAt: expiresAt,
+        maxHops: RelayDefaults.maxHops,
+        packetHash: packetHash,
+      );
+      final signature = await _native.signCanonical(canonical);
+
+      final packet = MeshPacket(
+        version: 1,
+        txId: txId,
+        keyId: cert.keyId,
+        fundingSource: fundingSource,
+        createdAt: now,
+        expiresAt: expiresAt,
+        maxHops: RelayDefaults.maxHops,
+        hopCount: 0,
+        ciphertext: ciphertext,
+        signature: signature,
+        direction: PacketDirection.sent,
+        route: DeliveryRoute.internet,
+        status: PacketStatus.pending,
+        localAmount: amount,
+        localCounterparty: receiverUpiId,
+        localRemarks: remarks,
+      );
+
+      await _native.savePacket(packet);
+      await _emitPackets();
+      return Result.success(packet);
+    } on AppFailure catch (e) {
+      return Result.failure(e);
+    } catch (e) {
+      return Result.failure(AppFailure(FailureType.unknown, 'Failed to create packet: $e', cause: e));
+    }
+  }
+
+  @override
+  Future<FaceToFaceClaim> createFaceToFaceClaim({
+    required MeshPacket packet,
+    required String receiverUpiId,
+    required double amount,
+  }) async {
+    final packetHash = HybridCryptoService.sha256HexOfUtf8(packet.ciphertext);
+    final amtStr = amount.toStringAsFixed(2);
+    final canonical = FaceToFaceClaim.canonicalFor(
+      txId: packet.txId,
+      packetHash: packetHash,
+      receiverUpiId: receiverUpiId,
+      amount: amtStr,
+      expiresAt: packet.expiresAt,
+    );
+    final sig = await _native.signCanonical(canonical);
+    return FaceToFaceClaim(
+      txId: packet.txId,
+      packetHash: packetHash,
+      receiverUpiId: receiverUpiId,
+      amount: amtStr,
+      expiresAt: packet.expiresAt,
+      claimSignature: sig,
+    );
+  }
+
+  bool verifyFaceToFaceHandover({
+    required MeshPacket packet,
+    required SignedKeyCert cert,
+    required FaceToFaceClaim claim,
+  }) {
+    if (!_crypto.verifyKeyCert(cert)) return false;
+    if (cert.keyId != packet.keyId) return false;
+    if (claim.txId != packet.txId) return false;
+    final packetHash = HybridCryptoService.sha256HexOfUtf8(packet.ciphertext);
+    if (claim.packetHash != packetHash) return false;
+    final canonicalPacket = MeshPacket.canonicalPayload(
+      version: packet.version,
+      txId: packet.txId,
+      keyId: packet.keyId,
+      fundingSource: packet.fundingSource,
+      createdAt: packet.createdAt,
+      expiresAt: packet.expiresAt,
+      maxHops: packet.maxHops,
+      packetHash: packetHash,
+    );
+    if (!_crypto.verifyEcP256Signature(canonicalPacket, packet.signature, cert.publicKeyBase64)) {
+      return false;
+    }
+    return _crypto.verifyEcP256Signature(
+      claim.canonicalPayload,
+      claim.claimSignature,
+      cert.publicKeyBase64,
+    );
+  }
+
+  @override
+  Future<List<MeshPacket>> getAllPackets() => _native.getAllPackets();
+
+  @override
+  Stream<List<MeshPacket>> watchAllPackets() async* {
+    yield await getAllPackets();
+    yield* _packetsController.stream;
+  }
+
+  @override
+  Future<Result<BridgeIngestResult>> uploadPacket(
+    MeshPacket packet, {
+    DeliveryRoute route = DeliveryRoute.internet,
+  }) async {
+    try {
+      final cfg = await _native.getConfig();
+      final nodeId = (cfg['nodeId'] as String?) ?? 'flutter-client';
+      final result = await _remote.ingestPacket(
+        packet,
+        bridgeNodeId: nodeId,
+        route: route.name,
+      );
+      if (result.receipt != null) {
+        if (!_crypto.verifySignedReceipt(result.receipt!)) {
+          return Result.failure(const AppFailure(
+            FailureType.securityKeyMismatch,
+            'Server receipt signature verification failed.',
+          ));
+        }
+        final status = result.isSettled ? 'SETTLED' : 'REJECTED';
+        await _native.updatePacket(
+          txId: packet.txId,
+          route: route.name,
+          status: status,
+          lastError: result.reason,
+          receiptJson: jsonEncode(result.receipt!.toJson()),
+        );
+        await _emitPackets();
+      } else if (result.isInvalid) {
+        await _native.updatePacket(
+          txId: packet.txId,
+          route: route.name,
+          status: 'REJECTED',
+          lastError: result.reason,
+        );
+        await _emitPackets();
+      }
       return Result.success(result);
     } catch (e) {
-      final failure = await _dioClient.mapError(e);
-      final exhausted = attempting.uploadAttempts >= BleProtocolConstants.maxRetries;
-      await _local.save(
-        attempting.copyWith(
-          status: exhausted ? PacketStatus.failed : packet.status,
-          lastError: failure.message,
-        ),
-      );
-      return Result.failure(failure);
+      return Result.failure(await _dioClient.mapError(e));
     }
+  }
+
+  @override
+  Future<Result<bool>> sendViaSms(MeshPacket packet, String gatewayPhone) async {
+    if (packet.fundingSource != FundingSource.offlineWallet) {
+      return Result.failure(const AppFailure(
+        FailureType.unknown,
+        'Only OFFLINE_WALLET packets can be sent over SMS.',
+      ));
+    }
+    final encoded = SmsWireCodec.encodePacket(packet);
+    final ok = await _native.sendMultipartSms(
+      phone: gatewayPhone,
+      text: encoded,
+      txId: packet.txId,
+    );
+    if (ok) {
+      await _native.updatePacket(txId: packet.txId, route: DeliveryRoute.sms.name);
+      await _emitPackets();
+      return Result.success(true);
+    }
+    return Result.failure(const AppFailure(
+      FailureType.permissionDenied,
+      'Could not send SMS. Check SMS permissions and gateway number.',
+    ));
+  }
+
+  @override
+  Future<void> pollPendingReceipts() async {
+    final all = await getAllPackets();
+    for (final p in all) {
+      if (p.status == PacketStatus.pending && p.direction == PacketDirection.sent) {
+        try {
+          final res = await _remote.fetchReceipt(p.txId);
+          if (res?.receipt != null && _crypto.verifySignedReceipt(res!.receipt!)) {
+            await _native.updatePacket(
+              txId: p.txId,
+              status: res.isSettled ? 'SETTLED' : 'REJECTED',
+              lastError: res.reason,
+              receiptJson: jsonEncode(res.receipt!.toJson()),
+            );
+          }
+        } catch (_) {}
+      }
+    }
+    await _emitPackets();
   }
 
   @override
   Future<void> uploadAllPending() async {
-    final pending = await getPendingUploadPackets();
-    for (final packet in pending) {
-      await uploadPacket(packet);
-    }
+    await _native.triggerUploadAndRelay();
+    await pollPendingReceipts();
   }
-
-  @override
-  Stream<List<MeshPacket>> watchAllPackets() => _local.watchAll();
 }

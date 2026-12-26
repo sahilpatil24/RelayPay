@@ -3,7 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/users_provider.dart';
-import '../payment/payment_screen.dart';
+import '../payment/amount_keypad_screen.dart';
 
 class UsersScreen extends ConsumerStatefulWidget {
   const UsersScreen({super.key});
@@ -94,7 +94,12 @@ class _UsersScreenState extends ConsumerState<UsersScreen> {
             subtitle: Text('${user.upiId} · ${user.mobile}'),
             trailing: const Icon(Icons.chevron_right_rounded),
             onTap: () => Navigator.of(context).push(
-              MaterialPageRoute(builder: (_) => PaymentScreen(receiver: user)),
+              MaterialPageRoute(
+                builder: (_) => AmountKeypadScreen(
+                  receiverUpiId: user.upiId,
+                  receiverName: user.name,
+                ),
+              ),
             ),
           );
         },

@@ -43,9 +43,12 @@ enum FailureType {
   duplicatePacket,
   uploadFailed,
   invalidCredentials,
-  conflict, // e.g. UPI ID / email already registered
+  conflict,
   notFound,
   serverError,
+  securityKeyMismatch,
+  insufficientOfflineBalance,
+  expired,
   unknown,
 }
 

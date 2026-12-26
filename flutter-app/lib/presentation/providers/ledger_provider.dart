@@ -89,3 +89,10 @@ final accountLedgerControllerProvider =
     StateNotifierProvider.autoDispose<AccountLedgerController, AccountLedgerState>(
   (ref) => AccountLedgerController(ref),
 );
+
+final syncedTransactionsProvider = FutureProvider<List<LedgerTransaction>>((ref) async {
+  final user = ref.watch(authControllerProvider).session?.user;
+  if (user == null) return [];
+  final res = await ref.read(ledgerRepositoryProvider).fetchTransactionsFor(user.upiId);
+  return res.when(success: (list) => list, failure: (_) => []);
+});
