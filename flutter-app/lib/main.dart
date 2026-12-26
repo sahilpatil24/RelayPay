@@ -5,43 +5,41 @@ import 'core/theme/app_theme.dart';
 import 'data/local/hive_boxes.dart';
 import 'presentation/providers/auth_provider.dart';
 import 'presentation/providers/core_providers.dart';
+import 'presentation/providers/theme_provider.dart';
 import 'presentation/screens/auth/login_screen.dart';
 import 'presentation/screens/home_shell.dart';
+import 'presentation/screens/onboarding/onboarding_screen.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await HiveBoxes.init();
-  runApp(const ProviderScope(child: UpiMeshApp()));
+  runApp(const ProviderScope(child: RelayPayApp()));
 }
 
-class UpiMeshApp extends ConsumerStatefulWidget {
-  const UpiMeshApp({super.key});
+class RelayPayApp extends ConsumerStatefulWidget {
+  const RelayPayApp({super.key});
 
   @override
-  ConsumerState<UpiMeshApp> createState() => _UpiMeshAppState();
+  ConsumerState<RelayPayApp> createState() => _RelayPayAppState();
 }
 
-class _UpiMeshAppState extends ConsumerState<UpiMeshApp> {
+class _RelayPayAppState extends ConsumerState<RelayPayApp> {
   StreamSubscription<bool>? _reconnectSub;
 
   @override
   void initState() {
     super.initState();
 
-    // Apply any previously-saved server address (see the login screen's
-    // Settings icon) before anything else fires a network call.
     final savedBaseUrl = HiveBoxes.settings.get('server_base_url') as String?;
     if (savedBaseUrl != null && savedBaseUrl.isNotEmpty) {
       ref.read(dioClientProvider).setBaseUrl(savedBaseUrl);
+      ref.read(nativeRelayBridgeProvider).setConfig(baseUrl: savedBaseUrl);
     }
 
-    // Auto-upload pending packets the moment connectivity comes back —
-    // set up once, independent of which screen is visible.
     _reconnectSub = ref.read(connectivityServiceProvider).onConnectivityRestored.listen((_) {
       ref.read(packetRepositoryProvider).uploadAllPending();
     });
 
-    // Also trigger immediately on startup if the device is already online
     ref.read(connectivityServiceProvider).isOnline.then((online) {
       if (online) {
         ref.read(packetRepositoryProvider).uploadAllPending();
@@ -57,10 +55,13 @@ class _UpiMeshAppState extends ConsumerState<UpiMeshApp> {
 
   @override
   Widget build(BuildContext context) {
+    final themeMode = ref.watch(themeModeProvider);
     return MaterialApp(
-      title: 'UPI Offline Mesh',
+      title: 'Relay Pay',
       debugShowCheckedModeBanner: false,
       theme: AppTheme.light,
+      darkTheme: AppTheme.dark,
+      themeMode: themeMode,
       home: const _RootRouter(),
     );
   }
@@ -71,14 +72,25 @@ class _RootRouter extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final auth = ref.watch(authControllerProvider);
+    final onboardingDone = ref.watch(onboardingCompleteProvider);
+    if (!onboardingDone) {
+      return const OnboardingScreen();
+    }
 
+    final auth = ref.watch(authControllerProvider);
     if (auth.restoring) {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
     if (!auth.isLoggedIn) {
       return const LoginScreen();
     }
+
+    // Ensure foreground service & offline keys are primed once logged in
+    Future.microtask(() async {
+      await ref.read(nativeRelayBridgeProvider).startForegroundService();
+      await ref.read(packetRepositoryImplProvider).primePublicKeyAndCert();
+    });
+
     return const HomeShell();
   }
 }
